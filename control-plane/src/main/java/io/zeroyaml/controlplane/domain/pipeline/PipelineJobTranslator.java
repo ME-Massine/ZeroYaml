@@ -3,6 +3,7 @@ package io.zeroyaml.controlplane.domain.pipeline;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -12,7 +13,8 @@ import io.zeroyaml.controlplane.domain.job.JobId;
 
 /**
  * Turns a {@link Pipeline} into the executable Jobs that carry it out: one Job
- * per step, in step order, each carrying its step's dependencies.
+ * per step, in step order, each carrying the identities of the Jobs this plan
+ * creates for the steps it depends on.
  *
  * <p>Each Job runs the step's {@link PipelineStep#execution()} against the
  * pipeline's {@link Pipeline#source()}, so the repository location and revision
@@ -47,10 +49,14 @@ public final class PipelineJobTranslator {
 		Objects.requireNonNull(createdAt, "createdAt must not be null");
 
 		var jobs = new ArrayList<PipelineJob>(pipeline.steps().size());
+		var jobIdsByStep = new HashMap<String, JobId>();
 		var position = 1;
 		for (var step : pipeline.steps()) {
 			var job = Job.create(jobIdFor(pipeline, step), pipeline.source(), step.execution(), createdAt);
-			jobs.add(new PipelineJob(pipeline.id(), position++, step.name(), job, step.dependsOn()));
+			// Pipeline guarantees every dependency names an earlier step, so it is already resolved.
+			var dependsOn = step.dependsOn().stream().map(jobIdsByStep::get).toList();
+			jobIdsByStep.put(step.name(), job.id());
+			jobs.add(new PipelineJob(pipeline.id(), position++, step.name(), job, dependsOn));
 		}
 		return List.copyOf(jobs);
 	}
