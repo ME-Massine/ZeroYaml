@@ -50,7 +50,9 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * time. Skips are recorded first, in step order. A step that waits for a
  * dependency is left untouched; the completion of that dependency calls this
  * class again. A failed, cancelled, or skipped step affects only the steps that
- * depend on it, directly or transitively; independent steps keep running.</p>
+ * depend on it, directly or transitively; independent steps keep running. An
+ * unexpected failure while dispatching one step is logged and does not stop the
+ * other ready steps from being dispatched.</p>
  *
  * <p>A queued Job without a Runner assignment is checked against its recorded
  * dependencies again before every dispatch, because a revised plan can add a
@@ -76,7 +78,9 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  *       skipped;</li>
  *   <li>any other transport failure: whether the Runner started the Job is
  *       unknown, so it stays queued and assigned. If the Runner did start it,
- *       its reports are still accepted.</li>
+ *       its reports are still accepted. The Runner may be unreachable, so the
+ *       call sends nothing more: remaining ready steps are queued without an
+ *       assignment, where the retry scan finds them.</li>
  * </ul>
  *
  * <p>When no Runner is eligible, the Job stays queued without an assignment.
@@ -162,15 +166,15 @@ class PipelineProgression {
 		Objects.requireNonNull(pipelineId, "pipelineId must not be null");
 		Objects.requireNonNull(source, "source must not be null");
 
-		var attempted = new HashSet<JobId>();
+		var call = new AdvanceCall();
 		var abandoned = true;
 		while (abandoned) {
-			abandoned = advanceOnce(pipelineId, source, attempted);
+			abandoned = advanceOnce(pipelineId, source, call);
 		}
 	}
 
 	/** Returns true when a dispatch was abandoned, so the schedule must be computed again. */
-	private boolean advanceOnce(PipelineId pipelineId, RepositoryReference source, Set<JobId> attempted) {
+	private boolean advanceOnce(PipelineId pipelineId, RepositoryReference source, AdvanceCall call) {
 		var steps = jobs.findPipelineStepStatuses(pipelineId, source);
 		if (steps.isEmpty()) {
 			return false;
@@ -199,9 +203,12 @@ class PipelineProgression {
 			var step = steps.get(index).reference();
 			switch (decisions.get(index)) {
 				case StepDecision.Ready ready -> {
-					if (attempted.add(step.jobId())) {
-						abandoned |= !dispatch(step);
+					if (call.attempted.add(step.jobId())) {
+						abandoned |= dispatchOrHold(step, call);
 					}
+				}
+				case StepDecision.Dispatched dispatched -> {
+					// Its Runner's reports drive it from here.
 				}
 				case StepDecision.Blocked blocked -> log.debug(
 						"Job {} (pipeline {} step {} '{}') waits for {}", step.jobId().value(),
@@ -227,11 +234,44 @@ class PipelineProgression {
 		return abandoned;
 	}
 
-	/** Returns false when the step was abandoned, so the steps that depend on it cannot run either. */
-	private boolean dispatch(PipelineJobReference step) {
+	/**
+	 * Dispatches one ready step, or only queues it after an earlier dispatch of the
+	 * same call ended with an unknown outcome. A failure is contained here so that it
+	 * never keeps independent ready steps from starting.
+	 *
+	 * @return true when the step was abandoned, so the schedule must be computed again
+	 */
+	private boolean dispatchOrHold(PipelineJobReference step, AdvanceCall call) {
+		try {
+			if (call.dispatchesHeld) {
+				hold(step);
+				return false;
+			}
+			var outcome = dispatch(step);
+			call.dispatchesHeld = outcome == DispatchOutcome.UNKNOWN;
+			return outcome == DispatchOutcome.ABANDONED;
+		}
+		catch (RuntimeException ex) {
+			log.error("Could not dispatch job {} (pipeline {} step {} '{}')", step.jobId().value(),
+					step.pipelineId().value(), step.position(), step.stepName(), ex);
+			return false;
+		}
+	}
+
+	/** Queues a ready step without a Runner, which is the state the retry scan looks for. */
+	private void hold(PipelineJobReference step) {
+		jobs.update(step.jobId(), job -> {
+			if (job.status() == JobStatus.CREATED) {
+				job.queue(clock.instant());
+			}
+			return job.status();
+		});
+	}
+
+	private DispatchOutcome dispatch(PipelineJobReference step) {
 		var claim = jobs.update(step.jobId(), job -> claim(job, step)).orElseThrow();
 		if (!(claim instanceof Claim.Assigned assigned)) {
-			return true;
+			return DispatchOutcome.HANDLED;
 		}
 
 		var job = assigned.job();
@@ -246,7 +286,7 @@ class PipelineProgression {
 						}
 						return current.status();
 					});
-					return true;
+					return DispatchOutcome.HANDLED;
 				}
 				return abandon(step, "runner rejected the dispatch: " + result.rejection().orElseThrow() + " (" + result.message() + ")");
 			}
@@ -263,7 +303,7 @@ class PipelineProgression {
 			log.info("Dispatched job {} (pipeline {} step {} '{}') to runner {} instance {}",
 					job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
 					assigned.runner().runnerId(), assigned.runner().instanceId());
-			return true;
+			return DispatchOutcome.HANDLED;
 		}
 		catch (RunnerClientException ex) {
 			if (ex.getStatusCode() == Status.Code.INVALID_ARGUMENT || ex.getStatusCode() == Status.Code.FAILED_PRECONDITION) {
@@ -274,7 +314,7 @@ class PipelineProgression {
 							+ "assigned, because the runner may have started it",
 					job.id().value(), step.pipelineId().value(), step.position(), assigned.runner().runnerId(),
 					ex.getStatusCode());
-			return true;
+			return DispatchOutcome.UNKNOWN;
 		}
 	}
 
@@ -298,7 +338,7 @@ class PipelineProgression {
 		};
 	}
 
-	private boolean abandon(PipelineJobReference step, String reason) {
+	private DispatchOutcome abandon(PipelineJobReference step, String reason) {
 		log.warn("Job {} (pipeline {} step {} '{}') is cancelled: {}",
 				step.jobId().value(), step.pipelineId().value(), step.position(), step.stepName(), reason);
 		jobs.update(step.jobId(), job -> {
@@ -307,7 +347,7 @@ class PipelineProgression {
 			}
 			return job.status();
 		});
-		return false;
+		return DispatchOutcome.ABANDONED;
 	}
 
 	/**
@@ -376,6 +416,22 @@ class PipelineProgression {
 	}
 
 	private record PipelineRun(PipelineId pipelineId, RepositoryReference source) { }
+
+	/** State of one {@link #advance} call, kept across its passes. */
+	private static final class AdvanceCall {
+
+		private final Set<JobId> attempted = new HashSet<>();
+		private boolean dispatchesHeld;
+	}
+
+	private enum DispatchOutcome {
+		/** Sent, left queued for a later call, or no longer dispatchable. */
+		HANDLED,
+		/** Cancelled, so the steps that depend on it cannot run either. */
+		ABANDONED,
+		/** The transport failed and the Runner may have started the Job. */
+		UNKNOWN
+	}
 
 	private sealed interface Claim {
 

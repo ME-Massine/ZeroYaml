@@ -4,8 +4,11 @@ import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RU
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -178,6 +181,75 @@ class PipelineProgressionTest {
 		assertEquals(RUNNER, job(steps.get(0)).runnerAssignment().orElseThrow());
 		assertEquals(JobStatus.CREATED, status(steps.get(1)));
 		assertEquals(1, runner.dispatched.size());
+	}
+
+	@Test
+	void anUnexpectedDispatchFailureDoesNotKeepIndependentStepsFromStarting() {
+		var steps = createPipeline(step("lint"), step("build"), step("test", "build"));
+		runner.answer = job -> {
+			if (job.id().equals(steps.get(0))) {
+				throw new IllegalStateException("Runner acknowledged a different job than the one dispatched");
+			}
+			return JobDispatchResult.accepted(job.id(), RUNNER, "accepted");
+		};
+
+		progression.advance(PIPELINE, SOURCE);
+
+		assertEquals(List.of(steps.get(0), steps.get(1)), dispatchedIds());
+		assertEquals(JobStatus.QUEUED, status(steps.get(0)));
+		assertEquals(RUNNER, job(steps.get(0)).runnerAssignment().orElseThrow());
+		assertEquals(RUNNER, job(steps.get(1)).runnerAssignment().orElseThrow());
+		assertEquals(JobStatus.CREATED, status(steps.get(2)));
+	}
+
+	@Test
+	void anUnknownDispatchOutcomeHoldsTheOtherReadyStepsForTheRetryScan() {
+		var steps = createPipeline(step("lint"), step("build"), step("docs"));
+		runner.answer = job -> {
+			throw new RunnerClientException(Status.Code.UNAVAILABLE, "connection refused", null);
+		};
+
+		progression.advance(PIPELINE, SOURCE);
+
+		assertEquals(List.of(steps.get(0)), dispatchedIds());
+		assertEquals(RUNNER, job(steps.get(0)).runnerAssignment().orElseThrow());
+		for (var held : steps.subList(1, 3)) {
+			assertEquals(JobStatus.QUEUED, status(held));
+			assertTrue(job(held).runnerAssignment().isEmpty());
+		}
+
+		runner.answer = job -> JobDispatchResult.accepted(job.id(), RUNNER, "accepted");
+		progression.retryQueued();
+
+		assertEquals(steps, dispatchedIds());
+	}
+
+	@Test
+	void anUnknownDispatchOutcomeStillHoldsStepsAfterAnAbandonedDispatchInTheSameCall() {
+		var steps = createPipeline(step("lint"), step("build"), step("docs"), step("report", "lint"));
+		runner.answer = job -> {
+			throw new RunnerClientException(job.id().equals(steps.get(0))
+					? Status.Code.INVALID_ARGUMENT : Status.Code.UNAVAILABLE, "test failure", null);
+		};
+
+		progression.advance(PIPELINE, SOURCE);
+
+		assertEquals(List.of(steps.get(0), steps.get(1)), dispatchedIds());
+		assertEquals(JobStatus.CANCELLED, status(steps.get(0)));
+		assertEquals(JobStatus.QUEUED, status(steps.get(2)));
+		assertTrue(job(steps.get(2)).runnerAssignment().isEmpty());
+		assertEquals(JobStatus.SKIPPED, status(steps.get(3)));
+	}
+
+	@Test
+	void anAssignedJobIsNotUpdatedAgainWhileItsDispatchIsOpen() {
+		var steps = createPipeline(step("build"));
+		progression.advance(PIPELINE, SOURCE);
+		var store = spy(jobs);
+
+		new PipelineProgression(store, selector, runner, clock).advance(PIPELINE, SOURCE);
+
+		verify(store, never()).update(eq(steps.getFirst()), any());
 	}
 
 	@Test

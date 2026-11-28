@@ -61,3 +61,7 @@ allows the `SKIPPED` status: a skipped Job has a completion time but no queue
 time, start time, Runner assignment, or failure. Rolling back requires changing
 `SKIPPED` rows to `CANCELLED` and dropping `step_dependencies` before restoring
 the V3 constraints.
+
+Stop every Control Plane instance that predates V4 before applying it. The
+previous version inserts pipeline Jobs without `step_dependencies`, which the
+new constraint refuses, so it cannot record a push once V4 is applied.

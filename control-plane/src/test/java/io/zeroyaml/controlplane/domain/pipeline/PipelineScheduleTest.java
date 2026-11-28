@@ -30,6 +30,7 @@ import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule.StepState;
 class PipelineScheduleTest {
 
 	private static final StepDecision READY = new StepDecision.Ready();
+	private static final StepDecision DISPATCHED = new StepDecision.Dispatched();
 	private static final StepDecision RUNNING_DECISION = new StepDecision.Running();
 
 	@Test
@@ -101,7 +102,7 @@ class PipelineScheduleTest {
 				step("cancelled", CANCELLED),
 				step("skipped", SKIPPED)));
 
-		assertEquals(List.of(READY, RUNNING_DECISION, settled(SUCCEEDED), settled(FAILED), settled(CANCELLED),
+		assertEquals(List.of(DISPATCHED, RUNNING_DECISION, settled(SUCCEEDED), settled(FAILED), settled(CANCELLED),
 				settled(SKIPPED)), schedule.decisions());
 		assertFalse(schedule.isComplete());
 	}
@@ -133,7 +134,7 @@ class PipelineScheduleTest {
 		// The Runner may already have received it, so only the Runner's reports decide it now.
 		var schedule = PipelineSchedule.of(List.of(step("build", FAILED), assigned("test", QUEUED, "build")));
 
-		assertEquals(READY, schedule.decisions().get(1));
+		assertEquals(DISPATCHED, schedule.decisions().get(1));
 	}
 
 	@Test

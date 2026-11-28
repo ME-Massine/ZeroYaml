@@ -66,7 +66,7 @@ memory between calls.
 | `QUEUED` without a Runner assignment | all `SUCCEEDED`, or none | `Ready`: dispatch now |
 | `QUEUED` without a Runner assignment | at least one `FAILED`, `CANCELLED`, `SKIPPED`, or itself unable to run | `Withdraw`: record `CANCELLED`, naming those dependencies |
 | `QUEUED` without a Runner assignment | otherwise | `Blocked`: wait, naming the dependencies still pending |
-| `QUEUED` with a Runner assignment | not consulted | `Ready`: the dispatch is still open |
+| `QUEUED` with a Runner assignment | not consulted | `Dispatched`: the dispatch is still open |
 | `RUNNING` | not consulted | `Running` |
 | terminal | not consulted | `Settled` |
 
@@ -97,7 +97,10 @@ every skip and withdrawal first and then dispatches every ready step, both in
 step order, so the order of dispatch is deterministic and independent steps are
 dispatched together. A dispatch that is abandoned (cancelled) can make more
 steps skippable, so the schedule is computed again until a pass abandons
-nothing; each Job is attempted at most once in the call.
+nothing; each Job is attempted at most once in the call. An unexpected failure
+while dispatching one step does not stop the others. After a dispatch with an
+unknown outcome, the remaining ready steps are only queued, and the retry scan
+dispatches them later.
 Skipping publishes no lifecycle event, as with cancellation. See
 [Pipeline orchestration](./pipeline-orchestration.md#step-progression).
 

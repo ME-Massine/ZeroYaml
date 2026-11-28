@@ -41,9 +41,9 @@ import io.zeroyaml.controlplane.domain.job.JobStatus;
  *   <li>Any other waiting step is {@link StepDecision.Blocked} and names the
  *       dependencies it still waits for.</li>
  *   <li>A queued step with a Runner assignment may already have been sent to
- *       that Runner, so its dependencies are no longer consulted and it stays
- *       {@link StepDecision.Ready} until the Runner reports it; a running step
- *       is {@link StepDecision.Running}; a terminal step is
+ *       that Runner, so its dependencies are no longer consulted and it is
+ *       {@link StepDecision.Dispatched} until the Runner reports it; a running
+ *       step is {@link StepDecision.Running}; a terminal step is
  *       {@link StepDecision.Settled}.</li>
  * </ul>
  *
@@ -142,7 +142,7 @@ public final class PipelineSchedule {
 		var state = states.get(index);
 		if (!state.isWaiting()) {
 			return switch (state.status()) {
-				case QUEUED -> new StepDecision.Ready();
+				case QUEUED -> new StepDecision.Dispatched();
 				case RUNNING -> new StepDecision.Running();
 				case SUCCEEDED, FAILED, CANCELLED, SKIPPED -> new StepDecision.Settled(state.status());
 				case CREATED -> throw new IllegalStateException("a created step is always waiting");
@@ -213,11 +213,11 @@ public final class PipelineSchedule {
 	/** What one step needs next. */
 	public sealed interface StepDecision {
 
-		/**
-		 * The step's Job may be dispatched now: every dependency succeeded, or the
-		 * Job is already assigned to a Runner and its dispatch is still open.
-		 */
+		/** The step's Job may be dispatched now: every dependency succeeded. */
 		record Ready() implements StepDecision { }
+
+		/** The step's Job is assigned to a Runner and its dispatch is still open. */
+		record Dispatched() implements StepDecision { }
 
 		/**
 		 * The step waits for dependencies that have not ended yet.

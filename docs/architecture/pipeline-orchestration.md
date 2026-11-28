@@ -98,8 +98,8 @@ and acts on each decision:
 | --- | --- |
 | `Skip` | Record the Job as `SKIPPED` and log the dependencies that did not succeed. |
 | `Withdraw` | Record the queued, unassigned Job as `CANCELLED` and log the dependencies that did not succeed. |
-| `Ready`, Job `CREATED` or `QUEUED` without an assignment | Dispatch the step. |
-| `Ready`, Job `QUEUED` with an assignment | Nothing; the dispatch outcome is still open. |
+| `Ready` | Dispatch the step. |
+| `Dispatched` | Nothing; the dispatch outcome is still open. |
 | `Blocked` | Nothing; the completion of a pending dependency runs progression again. |
 | `Running` or `Settled` | Nothing. |
 
@@ -110,7 +110,9 @@ while it waited for a Runner is respected. Every ready step is dispatched in the
 same call, so steps that do not depend on each other run in parallel when Runner
 capacity allows. When a dispatch is abandoned, its Job is cancelled and the
 schedule is computed again, so the steps that depend on it are skipped in the
-same call. A Job already attempted in that call is not attempted again.
+same call. A Job already attempted in that call is not attempted again. An
+unexpected failure while dispatching one step is logged, and the other ready
+steps are still dispatched.
 
 A step is therefore dispatched only after every step it depends on
 `SUCCEEDED`, and a failed, cancelled, or skipped step stops only the steps that
@@ -157,7 +159,7 @@ arrives is accepted. The outcome is then handled as follows:
 | Rejected as Runner unavailable | Job stays queued without an assignment; a later progression can retry. |
 | Other Runner rejection | Job is cancelled and the rejection reason is logged; the steps that depend on it are skipped. |
 | `INVALID_ARGUMENT` or `FAILED_PRECONDITION` | Job is cancelled, because the Runner can never run it; the steps that depend on it are skipped. |
-| Any other failure, such as `DEADLINE_EXCEEDED` or `UNAVAILABLE` | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. |
+| Any other failure, such as `DEADLINE_EXCEEDED` or `UNAVAILABLE` | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. After a transport failure, the remaining ready steps of that call are queued without an assignment instead of being sent, and the retry scan dispatches them. |
 
 Each cancellation is logged with the Job, pipeline, step, and reason.
 
@@ -229,7 +231,17 @@ against a real Runner and Docker is the automated test of #31.
   pushes and completions. A redelivered push resumes a pipeline whose step
   waited for a Runner or whose completion was lost.
 - A Job whose `RunJob` outcome is unknown stays `QUEUED` and assigned.
-  Recovering it is Phase 5 work (#210).
+  Recovering it is Phase 5 work (#210). While an unreachable Runner is still
+  considered healthy, each call for a run can leave one more Job in this state.
+- The retry scan finds only Jobs that are `QUEUED` without an assignment. A step
+  that became ready, or that should be skipped, stays `CREATED` when the Control
+  Plane stops before it handles the completion, until a redelivered push or
+  another completion of the run. The same holds for a step whose Job store
+  update failed before it was queued. Reconciling runs at startup is Phase 5
+  work (#209).
+- A Job identity leaves out the step's dependencies. A step that was skipped or
+  cancelled under one plan is therefore not run again by a revised plan of the
+  same revision that changes only its dependencies.
 - Dispatch reaches one configured Runner endpoint. With several registered
   Runners, a selection that does not match the endpoint's process cancels the
   Job instead of routing it.

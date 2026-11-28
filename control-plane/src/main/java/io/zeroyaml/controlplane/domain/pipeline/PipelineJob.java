@@ -42,16 +42,4 @@ public record PipelineJob(PipelineId pipelineId, int position, String stepName, 
 		// copyOf also rejects a null entry.
 		dependsOn = List.copyOf(dependsOn);
 	}
-
-	/**
-	 * Creates a pipeline Job whose step depends on no other step.
-	 *
-	 * @param pipelineId pipeline the step belongs to
-	 * @param position 1-based position of the step in {@link Pipeline#steps()}
-	 * @param stepName name of the step the Job executes
-	 * @param job Job executing the step
-	 */
-	public PipelineJob(PipelineId pipelineId, int position, String stepName, Job job) {
-		this(pipelineId, position, stepName, job, List.of());
-	}
 }

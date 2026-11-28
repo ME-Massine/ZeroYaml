@@ -193,7 +193,6 @@ class PipelineJobTranslatorTest {
 		dependencies.add(new JobId(UUID.fromString("7d3c5a1e-0000-4000-8000-0000000000a2")));
 
 		assertEquals(List.of(lint), pipelineJob.dependsOn());
-		assertEquals(List.of(), new PipelineJob(PIPELINE_ID, 1, "build", job).dependsOn());
 		assertThrows(NullPointerException.class, () -> new PipelineJob(PIPELINE_ID, 1, "build", job, null));
 	}
 
@@ -202,7 +201,7 @@ class PipelineJobTranslatorTest {
 		var job = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(step("build", "make"))), CREATED_AT)
 				.get(0).job();
 
-		assertThrows(IllegalArgumentException.class, () -> new PipelineJob(PIPELINE_ID, 0, "build", job));
+		assertThrows(IllegalArgumentException.class, () -> new PipelineJob(PIPELINE_ID, 0, "build", job, List.of()));
 	}
 
 	private static List<JobId> jobIds(List<PipelineJob> jobs) {

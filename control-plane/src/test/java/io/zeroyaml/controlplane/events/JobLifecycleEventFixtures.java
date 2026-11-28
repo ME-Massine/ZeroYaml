@@ -35,7 +35,7 @@ final class JobLifecycleEventFixtures {
 	}
 
 	static PipelineJob acceptedJob() {
-		return new PipelineJob(PIPELINE_ID, 2, "test", createdJob());
+		return new PipelineJob(PIPELINE_ID, 2, "test", createdJob(), List.of());
 	}
 
 	static Job runningJob() {
