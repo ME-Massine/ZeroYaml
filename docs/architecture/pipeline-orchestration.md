@@ -107,12 +107,12 @@ Skips and withdrawals are recorded first and dispatches follow, both in step
 order. A queued Job without an assignment is decided from its recorded
 dependencies like a created one, so a dependency that a revised plan added
 while it waited for a Runner is respected. Every ready step is dispatched in the
-same call, so steps that do not depend on each other run in parallel when Runner
+same call until the Runner is unavailable, so steps that do not depend on each other run in parallel when Runner
 capacity allows. When a dispatch is abandoned, its Job is cancelled and the
 schedule is computed again, so the steps that depend on it are skipped in the
-same call. A Job already attempted in that call is not attempted again. An
-unexpected failure while dispatching one step is logged, and the other ready
-steps are still dispatched.
+same call. A Job already attempted in that call is not attempted again. A
+failure to record one step's skip, withdrawal, or dispatch is logged, and the
+other steps are still handled.
 
 A step is therefore dispatched only after every step it depends on
 `SUCCEEDED`, and a failed, cancelled, or skipped step stops only the steps that
@@ -138,9 +138,9 @@ available, the Job stays `QUEUED` without an assignment and a warning is
 logged. A bounded scan runs at five-second intervals and retries unassigned
 queued Jobs, including after a Control Plane restart; a redelivered push also
 retries them. The scan reduces its page to distinct pipeline runs and advances
-each run once, so a Runner that keeps answering unavailable costs one dispatch
-attempt per queued Job per scan; Jobs still queued afterwards wait for the next
-scan. Paging and other work can delay a retry beyond one interval.
+each run once, and it sends nothing more after the Runner answers unavailable or
+the outcome of a dispatch is unknown, so such a Runner costs one dispatch
+attempt per scan; Jobs still queued afterwards wait for the next scan. Paging and other work can delay a retry beyond one interval.
 
 GitHub rate-limit responses schedule up to two retries of the push, with at
 least one minute of delay and exponential backoff. Numeric `Retry-After` and
@@ -156,10 +156,10 @@ arrives is accepted. The outcome is then handled as follows:
 | --- | --- |
 | Accepted by the assigned Runner process | Job stays `QUEUED` until the running report. |
 | Accepted by any other Runner process | Job is cancelled; the steps that depend on it are skipped. |
-| Rejected as Runner unavailable | Job stays queued without an assignment; a later progression can retry. |
+| Rejected as Runner unavailable | Job stays queued without an assignment and the refusal is logged; the remaining ready steps are queued without being sent, and the retry scan dispatches them. |
 | Other Runner rejection | Job is cancelled and the rejection reason is logged; the steps that depend on it are skipped. |
 | `INVALID_ARGUMENT` or `FAILED_PRECONDITION` | Job is cancelled, because the Runner can never run it; the steps that depend on it are skipped. |
-| Any other failure, such as `DEADLINE_EXCEEDED` or `UNAVAILABLE` | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. After a transport failure, the remaining ready steps of that call are queued without an assignment instead of being sent, and the retry scan dispatches them. |
+| Any other failure, such as `DEADLINE_EXCEEDED`, `UNAVAILABLE`, or a malformed answer | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. The remaining ready steps are queued without being sent, as above. |
 
 Each cancellation is logged with the Job, pipeline, step, and reason.
 
@@ -202,9 +202,9 @@ pending when the process exits can be lost.
 The Runner frees its concurrency slot before it sends the terminal report.
 Without that, dispatching the next step could be refused as busy by the
 execution that just finished. When several steps are ready at once and the
-Runner has fewer free slots, it refuses the rest as unavailable; those Jobs stay
-queued without an assignment and the five-second retry scan dispatches them as
-slots free up. See
+Runner has fewer free slots, it refuses the first step beyond them as
+unavailable; that Job and the ready steps after it stay queued without an
+assignment and the five-second retry scan dispatches them as slots free up. See
 [Runner execution sandbox](./runner-execution-sandbox.md).
 
 ## First scenario
@@ -232,7 +232,8 @@ against a real Runner and Docker is the automated test of #31.
   waited for a Runner or whose completion was lost.
 - A Job whose `RunJob` outcome is unknown stays `QUEUED` and assigned.
   Recovering it is Phase 5 work (#210). While an unreachable Runner is still
-  considered healthy, each call for a run can leave one more Job in this state.
+  considered healthy, each push, completion, or retry scan can leave one more
+  Job in this state.
 - The retry scan finds only Jobs that are `QUEUED` without an assignment. A step
   that became ready, or that should be skipped, stays `CREATED` when the Control
   Plane stops before it handles the completion, until a redelivered push or
@@ -241,7 +242,8 @@ against a real Runner and Docker is the automated test of #31.
   work (#209).
 - A Job identity leaves out the step's dependencies. A step that was skipped or
   cancelled under one plan is therefore not run again by a revised plan of the
-  same revision that changes only its dependencies.
+  same revision that leaves the step itself unchanged, including when the plan
+  replaces a failed step it depends on.
 - Dispatch reaches one configured Runner endpoint. With several registered
   Runners, a selection that does not match the endpoint's process cancels the
   Job instead of routing it.

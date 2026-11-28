@@ -43,8 +43,9 @@ Legal transitions are:
 `SKIPPED` records a pipeline Job that never ran because a step it depends on
 ended without success; see
 [dependency-aware scheduling](./execution-model.md#dependency-aware-scheduling).
-It is reachable only from `CREATED`, because a Job is queued only after its
-dependencies succeeded. Terminal states cannot transition again. `JobStatus.canTransitionTo` is the
+It is reachable only from `CREATED`, because a Job is first queued only once its
+dependencies succeeded; a queued Job whose revised dependencies can no longer
+succeed is cancelled. Terminal states cannot transition again. `JobStatus.canTransitionTo` is the
 single source of these transitions, as defined by
 [execution model v1](./execution-model.md), and invalid transitions raise
 `InvalidJobTransitionException`. Timestamps must be ordered: creation must

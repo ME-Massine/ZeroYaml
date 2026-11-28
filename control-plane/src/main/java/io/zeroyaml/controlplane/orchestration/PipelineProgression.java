@@ -27,6 +27,7 @@ import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule.StepDecision;
 import io.zeroyaml.controlplane.execution.JobStore;
 import io.zeroyaml.controlplane.execution.PipelineJobReference;
+import io.zeroyaml.controlplane.runner.JobDispatchResult;
 import io.zeroyaml.controlplane.runner.RunnerClient;
 import io.zeroyaml.controlplane.runner.RunnerClientException;
 import io.zeroyaml.controlplane.runner.JobRejectionReason;
@@ -51,8 +52,8 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * dependency is left untouched; the completion of that dependency calls this
  * class again. A failed, cancelled, or skipped step affects only the steps that
  * depend on it, directly or transitively; independent steps keep running. An
- * unexpected failure while dispatching one step is logged and does not stop the
- * other ready steps from being dispatched.</p>
+ * failure to record one step's skip, withdrawal, or dispatch is logged and does
+ * not stop the other steps.</p>
  *
  * <p>A queued Job without a Runner assignment is checked against its recorded
  * dependencies again before every dispatch, because a revised plan can add a
@@ -71,23 +72,28 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * <ul>
  *   <li>accepted by the assigned Runner process: nothing more; status reports
  *       drive the Job from here;</li>
- *   <li>rejected as unavailable: clear the assignment so a later call can retry;</li>
+ *   <li>rejected as unavailable: clear the assignment so a later call can retry,
+ *       and send nothing more;</li>
  *   <li>accepted by another process, otherwise rejected, or refused with
  *       {@code INVALID_ARGUMENT} or {@code FAILED_PRECONDITION}: the Job is
  *       cancelled with the reason logged, and the steps that depend on it are
  *       skipped;</li>
- *   <li>any other transport failure: whether the Runner started the Job is
- *       unknown, so it stays queued and assigned. If the Runner did start it,
- *       its reports are still accepted. The Runner may be unreachable, so the
- *       call sends nothing more: remaining ready steps are queued without an
- *       assignment, where the retry scan finds them.</li>
+ *   <li>any other failure, including a malformed answer: whether the Runner
+ *       started the Job is unknown, so it stays queued and assigned, and nothing
+ *       more is sent. If the Runner did start it, its reports are still
+ *       accepted.</li>
  * </ul>
+ *
+ * <p>All dispatches go to one Runner endpoint, so once it is unavailable or its
+ * answer is unknown, the remaining ready steps of the call are only queued
+ * without an assignment, where the retry scan finds them. One retry scan counts
+ * as one call, whatever number of pipeline runs it advances.</p>
  *
  * <p>When no Runner is eligible, the Job stays queued without an assignment.
  * The next call for the pipeline selects again. One call attempts each Job at
  * most once, and a retry scan advances each pipeline run at most once, however
  * many of its Jobs are queued, so a Runner that keeps rejecting dispatches costs
- * one attempt per Job per scan.</p>
+ * one attempt per scan.</p>
  */
 @Component
 class PipelineProgression {
@@ -116,6 +122,10 @@ class PipelineProgression {
 	 */
 	void retryQueued() {
 		var pending = jobs.findQueuedUnassignedAfter(retryCursor);
+		if (pending.isEmpty() && retryCursor != null) {
+			// The previous page was the last one; start over now instead of losing a scan.
+			pending = jobs.findQueuedUnassignedAfter(null);
+		}
 		if (pending.isEmpty()) {
 			retryCursor = null;
 			return;
@@ -128,9 +138,10 @@ class PipelineProgression {
 				log.error("Could not retry queued job {}", id.value(), ex);
 			}
 		}
+		var call = new AdvanceCall();
 		for (var run : runs) {
 			try {
-				advance(run.pipelineId(), run.source());
+				advance(run.pipelineId(), run.source(), call);
 			} catch (RuntimeException ex) {
 				log.error("Could not retry queued jobs of pipeline {} at {}", run.pipelineId().value(),
 						run.source().revision(), ex);
@@ -166,7 +177,10 @@ class PipelineProgression {
 		Objects.requireNonNull(pipelineId, "pipelineId must not be null");
 		Objects.requireNonNull(source, "source must not be null");
 
-		var call = new AdvanceCall();
+		advance(pipelineId, source, new AdvanceCall());
+	}
+
+	private void advance(PipelineId pipelineId, RepositoryReference source, AdvanceCall call) {
 		var abandoned = true;
 		while (abandoned) {
 			abandoned = advanceOnce(pipelineId, source, call);
@@ -189,13 +203,19 @@ class PipelineProgression {
 
 		for (var index = 0; index < steps.size(); index++) {
 			var step = steps.get(index).reference();
-			switch (decisions.get(index)) {
-				case StepDecision.Skip skip -> skip(step, describe(skip.unsuccessfulDependencies(), stepsByJob));
-				case StepDecision.Withdraw withdraw ->
-						withdraw(step, describe(withdraw.unsuccessfulDependencies(), stepsByJob));
-				default -> {
-					// Handled below, after every skip and withdrawal is recorded.
+			try {
+				switch (decisions.get(index)) {
+					case StepDecision.Skip skip -> skip(step, describe(skip.unsuccessfulDependencies(), stepsByJob));
+					case StepDecision.Withdraw withdraw ->
+							withdraw(step, describe(withdraw.unsuccessfulDependencies(), stepsByJob));
+					default -> {
+						// Handled below, after every skip and withdrawal is attempted.
+					}
 				}
+			}
+			catch (RuntimeException ex) {
+				log.error("Could not skip or withdraw job {} (pipeline {} step {} '{}')", step.jobId().value(),
+						step.pipelineId().value(), step.position(), step.stepName(), ex);
 			}
 		}
 		var abandoned = false;
@@ -204,7 +224,7 @@ class PipelineProgression {
 			switch (decisions.get(index)) {
 				case StepDecision.Ready ready -> {
 					if (call.attempted.add(step.jobId())) {
-						abandoned |= dispatchOrHold(step, call);
+						abandoned |= dispatchOrHold(steps.get(index), call);
 					}
 				}
 				case StepDecision.Dispatched dispatched -> {
@@ -235,20 +255,23 @@ class PipelineProgression {
 	}
 
 	/**
-	 * Dispatches one ready step, or only queues it after an earlier dispatch of the
-	 * same call ended with an unknown outcome. A failure is contained here so that it
-	 * never keeps independent ready steps from starting.
+	 * Dispatches one ready step, or only queues it once the call holds dispatches. A
+	 * Job store failure is contained here so that it never keeps independent ready
+	 * steps from starting.
 	 *
 	 * @return true when the step was abandoned, so the schedule must be computed again
 	 */
-	private boolean dispatchOrHold(PipelineJobReference step, AdvanceCall call) {
+	private boolean dispatchOrHold(JobStore.PipelineStepStatus status, AdvanceCall call) {
+		var step = status.reference();
 		try {
 			if (call.dispatchesHeld) {
-				hold(step);
+				if (status.status() == JobStatus.CREATED) {
+					hold(step);
+				}
 				return false;
 			}
 			var outcome = dispatch(step);
-			call.dispatchesHeld = outcome == DispatchOutcome.UNKNOWN;
+			call.dispatchesHeld = outcome == DispatchOutcome.HOLD_REMAINING;
 			return outcome == DispatchOutcome.ABANDONED;
 		}
 		catch (RuntimeException ex) {
@@ -275,35 +298,9 @@ class PipelineProgression {
 		}
 
 		var job = assigned.job();
+		JobDispatchResult result;
 		try {
-			var result = runner.dispatchJob(job);
-			if (!result.isAccepted()) {
-				if (result.rejection().orElseThrow() == JobRejectionReason.RUNNER_UNAVAILABLE) {
-					jobs.update(step.jobId(), current -> {
-						if (current.status() == JobStatus.QUEUED
-								&& current.runnerAssignment().filter(assigned.runner()::equals).isPresent()) {
-							current.clearRejectedAssignment(assigned.runner());
-						}
-						return current.status();
-					});
-					return DispatchOutcome.HANDLED;
-				}
-				return abandon(step, "runner rejected the dispatch: " + result.rejection().orElseThrow() + " (" + result.message() + ")");
-			}
-			if (!result.runnerAssignment().orElseThrow().equals(assigned.runner())) {
-				// Only one Runner endpoint is configured. A different process answering
-				// means the selected Runner is not the one behind it, and that process's
-				// reports would be refused, so the Job cannot finish.
-				var answered = result.runnerAssignment().orElseThrow();
-				return abandon(step, "runner " + answered.runnerId() + " instance " + answered.instanceId()
-						+ " accepted the job, but it was assigned to runner " + assigned.runner().runnerId()
-						+ " instance " + assigned.runner().instanceId()
-						+ "; the configured zeroyaml.runner endpoint must reach the registered runner");
-			}
-			log.info("Dispatched job {} (pipeline {} step {} '{}') to runner {} instance {}",
-					job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
-					assigned.runner().runnerId(), assigned.runner().instanceId());
-			return DispatchOutcome.HANDLED;
+			result = runner.dispatchJob(job);
 		}
 		catch (RunnerClientException ex) {
 			if (ex.getStatusCode() == Status.Code.INVALID_ARGUMENT || ex.getStatusCode() == Status.Code.FAILED_PRECONDITION) {
@@ -314,8 +311,45 @@ class PipelineProgression {
 							+ "assigned, because the runner may have started it",
 					job.id().value(), step.pipelineId().value(), step.position(), assigned.runner().runnerId(),
 					ex.getStatusCode());
-			return DispatchOutcome.UNKNOWN;
+			return DispatchOutcome.HOLD_REMAINING;
 		}
+		catch (RuntimeException ex) {
+			log.error("Dispatch of job {} (pipeline {} step {}) to runner {} failed unexpectedly; it stays queued and "
+							+ "assigned, because the runner may have started it",
+					job.id().value(), step.pipelineId().value(), step.position(), assigned.runner().runnerId(), ex);
+			return DispatchOutcome.HOLD_REMAINING;
+		}
+
+		if (!result.isAccepted()) {
+			if (result.rejection().orElseThrow() == JobRejectionReason.RUNNER_UNAVAILABLE) {
+				jobs.update(step.jobId(), current -> {
+					if (current.status() == JobStatus.QUEUED
+							&& current.runnerAssignment().filter(assigned.runner()::equals).isPresent()) {
+						current.clearRejectedAssignment(assigned.runner());
+					}
+					return current.status();
+				});
+				log.info("Job {} (pipeline {} step {} '{}') stays queued: runner {} is unavailable ({})",
+						job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
+						assigned.runner().runnerId(), result.message());
+				return DispatchOutcome.HOLD_REMAINING;
+			}
+			return abandon(step, "runner rejected the dispatch: " + result.rejection().orElseThrow() + " (" + result.message() + ")");
+		}
+		if (!result.runnerAssignment().orElseThrow().equals(assigned.runner())) {
+			// Only one Runner endpoint is configured. A different process answering
+			// means the selected Runner is not the one behind it, and that process's
+			// reports would be refused, so the Job cannot finish.
+			var answered = result.runnerAssignment().orElseThrow();
+			return abandon(step, "runner " + answered.runnerId() + " instance " + answered.instanceId()
+					+ " accepted the job, but it was assigned to runner " + assigned.runner().runnerId()
+					+ " instance " + assigned.runner().instanceId()
+					+ "; the configured zeroyaml.runner endpoint must reach the registered runner");
+		}
+		log.info("Dispatched job {} (pipeline {} step {} '{}') to runner {} instance {}",
+				job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
+				assigned.runner().runnerId(), assigned.runner().instanceId());
+		return DispatchOutcome.HANDLED;
 	}
 
 	private Claim claim(Job job, PipelineJobReference step) {
@@ -417,7 +451,7 @@ class PipelineProgression {
 
 	private record PipelineRun(PipelineId pipelineId, RepositoryReference source) { }
 
-	/** State of one {@link #advance} call, kept across its passes. */
+	/** State of one {@link #advance} call or one retry scan, kept across its passes and runs. */
 	private static final class AdvanceCall {
 
 		private final Set<JobId> attempted = new HashSet<>();
@@ -425,12 +459,12 @@ class PipelineProgression {
 	}
 
 	private enum DispatchOutcome {
-		/** Sent, left queued for a later call, or no longer dispatchable. */
+		/** Accepted, left queued because no Runner was selected, or no longer dispatchable. */
 		HANDLED,
 		/** Cancelled, so the steps that depend on it cannot run either. */
 		ABANDONED,
-		/** The transport failed and the Runner may have started the Job. */
-		UNKNOWN
+		/** The Runner is unavailable, or its answer is unknown, so nothing more is sent to it. */
+		HOLD_REMAINING
 	}
 
 	private sealed interface Claim {

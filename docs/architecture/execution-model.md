@@ -97,10 +97,10 @@ every skip and withdrawal first and then dispatches every ready step, both in
 step order, so the order of dispatch is deterministic and independent steps are
 dispatched together. A dispatch that is abandoned (cancelled) can make more
 steps skippable, so the schedule is computed again until a pass abandons
-nothing; each Job is attempted at most once in the call. An unexpected failure
-while dispatching one step does not stop the others. After a dispatch with an
-unknown outcome, the remaining ready steps are only queued, and the retry scan
-dispatches them later.
+nothing; each Job is attempted at most once in the call. A failure to
+record one step's skip, withdrawal, or dispatch does not stop the others. Once
+the Runner is unavailable or the outcome of a dispatch is unknown, the remaining
+ready steps are only queued, and the retry scan dispatches them later.
 Skipping publishes no lifecycle event, as with cancellation. See
 [Pipeline orchestration](./pipeline-orchestration.md#step-progression).
 
@@ -118,8 +118,9 @@ the allowed transitions, and `Job` enforces it.
 
 Only `RUNNING` reaches `SUCCEEDED` or `FAILED`, because an outcome is observed
 only for an execution that started. Any non-terminal state may be cancelled.
-Only `CREATED` reaches `SKIPPED`, because a Job is queued only after its
-dependencies succeeded. A terminal state allows no transition, including to
+Only `CREATED` reaches `SKIPPED`, because a Job is first queued only once its
+dependencies succeeded. A queued Job to which a revised plan adds a dependency
+that ends without success is cancelled. A terminal state allows no transition, including to
 itself.
 
 `SKIPPED` and `CANCELLED` are different decisions. `CANCELLED` records that the

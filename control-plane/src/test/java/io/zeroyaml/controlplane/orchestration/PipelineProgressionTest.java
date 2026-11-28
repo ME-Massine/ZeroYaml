@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -184,7 +185,7 @@ class PipelineProgressionTest {
 	}
 
 	@Test
-	void anUnexpectedDispatchFailureDoesNotKeepIndependentStepsFromStarting() {
+	void aMalformedRunnerAnswerHoldsTheOtherReadyStepsForTheRetryScan() {
 		var steps = createPipeline(step("lint"), step("build"), step("test", "build"));
 		runner.answer = job -> {
 			if (job.id().equals(steps.get(0))) {
@@ -195,11 +196,107 @@ class PipelineProgressionTest {
 
 		progression.advance(PIPELINE, SOURCE);
 
-		assertEquals(List.of(steps.get(0), steps.get(1)), dispatchedIds());
+		assertEquals(List.of(steps.get(0)), dispatchedIds());
 		assertEquals(JobStatus.QUEUED, status(steps.get(0)));
 		assertEquals(RUNNER, job(steps.get(0)).runnerAssignment().orElseThrow());
-		assertEquals(RUNNER, job(steps.get(1)).runnerAssignment().orElseThrow());
+		assertEquals(JobStatus.QUEUED, status(steps.get(1)));
+		assertTrue(job(steps.get(1)).runnerAssignment().isEmpty());
 		assertEquals(JobStatus.CREATED, status(steps.get(2)));
+
+		progression.retryQueued();
+
+		assertEquals(List.of(steps.get(0), steps.get(1)), dispatchedIds());
+	}
+
+	@Test
+	void aJobStoreFailureForOneReadyStepDoesNotKeepIndependentStepsFromStarting() {
+		var steps = createPipeline(step("lint"), step("build"));
+
+		progressionWithFailingUpdate(steps.get(0)).advance(PIPELINE, SOURCE);
+
+		assertEquals(List.of(steps.get(1)), dispatchedIds());
+		assertEquals(JobStatus.CREATED, status(steps.get(0)));
+	}
+
+	@Test
+	void aFailedSkipDoesNotKeepIndependentStepsFromStarting(CapturedOutput output) {
+		var steps = createPipeline(step("build"), step("lint"), step("test", "build"), step("report", "lint"));
+		progression.advance(PIPELINE, SOURCE);
+		fail(steps.get(0));
+		succeed(steps.get(1));
+
+		progressionWithFailingUpdate(steps.get(2)).advanceAfter(steps.get(1));
+
+		assertEquals(JobStatus.CREATED, status(steps.get(2)));
+		assertEquals(List.of(steps.get(0), steps.get(1), steps.get(3)), dispatchedIds());
+		assertFalse(output.getOut().contains("finished:"));
+	}
+
+	@Test
+	void aFailedWithdrawalDoesNotKeepIndependentStepsFromStarting() {
+		var test = createPipeline(step("test")).getFirst();
+		selector.available = false;
+		progression.advance(PIPELINE, SOURCE);
+		var revised = createPipeline(step("build"), step("test", "build"), step("docs"));
+		selector.available = true;
+		jobs.update(revised.get(0), job -> { job.cancel(NOW); return job.status(); });
+
+		progressionWithFailingUpdate(test).advance(PIPELINE, SOURCE);
+
+		assertEquals(JobStatus.QUEUED, status(test));
+		assertEquals(List.of(revised.get(2)), dispatchedIds());
+	}
+
+	@Test
+	void anUnknownDispatchOutcomeEndsDispatchingForTheWholeRetryScan() {
+		var first = createPipeline(step("lint")).getFirst();
+		var otherSource = new RepositoryReference(SOURCE.location(), "89abcdef0123456789abcdef0123456789abcdef");
+		var second = ExecutionTestSupport.jobCreation(jobs, clock)
+				.createJobs(new Pipeline(PIPELINE, otherSource, List.of(step("lint")))).jobs().getFirst().jobId();
+		selector.available = false;
+		progression.advance(PIPELINE, SOURCE);
+		progression.advance(PIPELINE, otherSource);
+		selector.available = true;
+		runner.answer = job -> {
+			throw new RunnerClientException(Status.Code.UNAVAILABLE, "connection refused", null);
+		};
+
+		progression.retryQueued();
+
+		assertEquals(1, runner.dispatched.size());
+		var held = dispatchedIds().getFirst().equals(first) ? second : first;
+		assertEquals(JobStatus.QUEUED, status(held));
+		assertTrue(job(held).runnerAssignment().isEmpty());
+	}
+
+	@Test
+	void everyRetryScanAttemptsAQueuedJob() {
+		var build = createPipeline(step("build")).getFirst();
+		runner.answer = job -> JobDispatchResult.rejected(
+				job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "runner is busy");
+		progression.advance(PIPELINE, SOURCE);
+
+		progression.retryQueued();
+		progression.retryQueued();
+		progression.retryQueued();
+
+		assertEquals(List.of(build, build, build, build), dispatchedIds());
+	}
+
+	@Test
+	void aBusyRunnerIsAskedOnceAndTheRemainingReadyStepsWaitInOrder() {
+		var steps = createPipeline(step("lint"), step("build"), step("docs"));
+		runner.answer = job -> job.id().equals(steps.get(0))
+				? JobDispatchResult.accepted(job.id(), RUNNER, "accepted")
+				: JobDispatchResult.rejected(job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "runner is busy");
+
+		progression.advance(PIPELINE, SOURCE);
+
+		assertEquals(List.of(steps.get(0), steps.get(1)), dispatchedIds());
+		for (var waiting : steps.subList(1, 3)) {
+			assertEquals(JobStatus.QUEUED, status(waiting));
+			assertTrue(job(waiting).runnerAssignment().isEmpty());
+		}
 	}
 
 	@Test
@@ -442,8 +539,8 @@ class PipelineProgressionTest {
 
 		progression.retryQueued();
 
-		// One attempt per queued Job, not one advance of the whole run per queued Job.
-		assertEquals(steps, dispatchedIds());
+		// One advance of the run, which stops at the first refusal, not one per queued Job.
+		assertEquals(1, runner.dispatched.size());
 		steps.forEach(id -> assertTrue(job(id).runnerAssignment().isEmpty()));
 	}
 
@@ -451,7 +548,7 @@ class PipelineProgressionTest {
 	void anAbandonedDispatchDoesNotRetryUnavailableJobsInTheSameCall() {
 		var steps = createPipeline(step("lint"), step("build"), step("docs"));
 		runner.answer = job -> {
-			if (job.id().equals(steps.get(1))) {
+			if (job.id().equals(steps.get(0))) {
 				throw new RunnerClientException(Status.Code.INVALID_ARGUMENT, "invalid job", null);
 			}
 			return JobDispatchResult.rejected(
@@ -460,9 +557,9 @@ class PipelineProgressionTest {
 
 		progression.advance(PIPELINE, SOURCE);
 
-		assertEquals(steps, dispatchedIds());
-		assertEquals(JobStatus.QUEUED, status(steps.get(0)));
-		assertEquals(JobStatus.CANCELLED, status(steps.get(1)));
+		assertEquals(List.of(steps.get(0), steps.get(1)), dispatchedIds());
+		assertEquals(JobStatus.CANCELLED, status(steps.get(0)));
+		assertEquals(JobStatus.QUEUED, status(steps.get(1)));
 		assertEquals(JobStatus.QUEUED, status(steps.get(2)));
 	}
 
@@ -523,6 +620,13 @@ class PipelineProgressionTest {
 			}
 			return statuses;
 		}).when(store).findPipelineStepStatuses(PIPELINE, SOURCE);
+		return new PipelineProgression(store, selector, runner, clock);
+	}
+
+	/** A progression for which every update of one Job fails, as on a locked row. */
+	private PipelineProgression progressionWithFailingUpdate(JobId failing) {
+		var store = spy(jobs);
+		doThrow(new IllegalStateException("test failure")).when(store).update(eq(failing), any());
 		return new PipelineProgression(store, selector, runner, clock);
 	}
 

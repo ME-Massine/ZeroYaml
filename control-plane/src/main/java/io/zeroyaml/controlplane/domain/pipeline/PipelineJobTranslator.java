@@ -30,8 +30,9 @@ import io.zeroyaml.controlplane.domain.job.JobId;
  * recorded. A changed plan for the same revision yields new identities for the
  * changed steps and never reuses a recorded Job for another definition; Jobs of
  * the earlier plan stay recorded and untouched. Dependencies are not part of the
- * identity, so a step whose dependencies alone change keeps its Job; if that Job
- * already ended, for example as skipped, the revised plan does not run it again.
+ * identity, so a step whose own definition is unchanged keeps its Job even when a
+ * step it depends on is replaced; if that Job already ended, for example as
+ * skipped, the revised plan does not run it again.
  * Step names are unique within a pipeline, so the identities within one pipeline are distinct.</p>
  *
  * <p>The translation is a pure function of its arguments: it records nothing,
