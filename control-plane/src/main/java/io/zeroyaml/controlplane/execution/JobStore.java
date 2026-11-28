@@ -62,10 +62,12 @@ public interface JobStore {
 	 *
 	 * @param reference the step's Job
 	 * @param status current status of the Job
-	 * @param dependsOn names of the steps that must succeed before the Job may start; copied
-	 *        defensively
+	 * @param dependsOn Jobs that must succeed before the Job may start, as recorded by the plan
+	 *        that last recorded the Job; copied defensively
+	 * @param runnerAssigned whether the Job records a Runner assignment
 	 */
-	record PipelineStepStatus(PipelineJobReference reference, JobStatus status, List<String> dependsOn) {
+	record PipelineStepStatus(PipelineJobReference reference, JobStatus status, List<JobId> dependsOn,
+			boolean runnerAssigned) {
 
 		public PipelineStepStatus {
 			Objects.requireNonNull(reference, "reference must not be null");

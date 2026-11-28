@@ -28,7 +28,7 @@ class InMemoryJobStore implements JobStore {
 
 	private final ConcurrentHashMap<JobId, Job> jobsById = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<JobId, PipelineJobReference> pipelineJobs = new ConcurrentHashMap<>();
-	private final ConcurrentHashMap<JobId, List<String>> dependencies = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<JobId, List<JobId>> dependencies = new ConcurrentHashMap<>();
 
 	@Override
 	public Job recordIfAbsent(Job job) {
@@ -59,8 +59,11 @@ class InMemoryJobStore implements JobStore {
 	@Override
 	public List<PipelineStepStatus> findPipelineStepStatuses(PipelineId pipelineId, RepositoryReference source) {
 		return findByPipeline(pipelineId, source).stream()
-				.map(reference -> new PipelineStepStatus(reference, jobsById.get(reference.jobId()).status(),
-						dependencies.get(reference.jobId()))).toList();
+				.map(reference -> {
+					var job = jobsById.get(reference.jobId());
+					return new PipelineStepStatus(reference, job.status(), dependencies.get(reference.jobId()),
+							job.runnerAssignment().isPresent());
+				}).toList();
 	}
 
 	@Override

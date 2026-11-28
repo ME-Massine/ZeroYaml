@@ -45,13 +45,18 @@ an explicit export or retention decision first. PostgreSQL remains the only
 required state service for this feature; Redis and Kafka are not involved.
 
 `V4__add_step_dependencies_and_skipped_jobs.sql` (#170) adds
-`step_dependencies`, a JSON array of step names, to every pipeline Job, and a
-null value to every Job outside a pipeline. `findPipelineStepStatuses` returns
-it with each step's status, so dependency-aware scheduling decides from the
-database alone after a restart. Like the step position, the dependencies of a
-Job follow the latest recorded request for its step. The migration backfills
-existing pipeline Jobs so each one depends on every other step recorded before
-it in its run, which is the strict order those runs were executed in. It also
+`step_dependencies`, a JSON array of Job identities (UUID strings), to every
+pipeline Job, and a null value to every Job outside a pipeline. Each identity is
+the Job that the same plan created for a step depended on, so Jobs of different
+plans for one step name never satisfy or block each other.
+`findPipelineStepStatuses` returns the dependencies with each step's status and
+whether the Job is assigned to a Runner, so dependency-aware scheduling decides
+from the database alone after a restart. Like the step position, the
+dependencies of a Job follow the latest recorded request for its step. The
+migration backfills existing pipeline Jobs so each one depends on exactly the
+Jobs recorded before it in its run, in `(step_position, id)` order, including
+an earlier Job with the same step name; that is the strict order those runs
+were executed in. It also
 allows the `SKIPPED` status: a skipped Job has a completion time but no queue
 time, start time, Runner assignment, or failure. Rolling back requires changing
 `SKIPPED` rows to `CANCELLED` and dropping `step_dependencies` before restoring

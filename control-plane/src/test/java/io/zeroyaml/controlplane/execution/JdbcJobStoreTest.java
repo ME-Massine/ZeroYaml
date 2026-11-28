@@ -83,8 +83,8 @@ class JdbcJobStoreTest {
 		assertEquals(List.of(build, test), store.findByRepository(SOURCE.location()));
 		assertEquals(List.of(build, test), store.findBySource(SOURCE));
 		assertEquals(build, store.findPipelineJob(build.jobId()).orElseThrow());
-		assertEquals(List.of(new JobStore.PipelineStepStatus(build, JobStatus.CREATED, List.of()),
-				new JobStore.PipelineStepStatus(test, JobStatus.CREATED, List.of())),
+		assertEquals(List.of(new JobStore.PipelineStepStatus(build, JobStatus.CREATED, List.of(), false),
+				new JobStore.PipelineStepStatus(test, JobStatus.CREATED, List.of(), false)),
 				store.findPipelineStepStatuses(PIPELINE_ID, SOURCE));
 		assertEquals(SOURCE, store.find(build.jobId()).orElseThrow().repository());
 		assertEquals(List.of("mvn", "package"), store.find(build.jobId()).orElseThrow().execution().command());
@@ -248,6 +248,39 @@ class JdbcJobStoreTest {
 	}
 
 	@Test
+	void dependenciesNameTheJobsOfThePlanThatRecordedThem() {
+		var build = new PipelineStep("build", new ExecutionDefinition(List.of("mvn", "package"), "."));
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("mvn", "test"), "."), List.of("build"));
+		var service = new PipelineJobCreationService(store, event -> { }, Clock.fixed(NOW, ZoneOffset.UTC));
+		var first = service.createJobs(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test))).jobs();
+
+		var replacement = new PipelineStep("build", new ExecutionDefinition(List.of("mvn", "install"), "."));
+		var revised = service.createJobs(new Pipeline(PIPELINE_ID, SOURCE, List.of(replacement, test))).jobs();
+
+		var statuses = freshStore().findPipelineStepStatuses(PIPELINE_ID, SOURCE);
+		var testStatus = statuses.stream().filter(status -> status.reference().jobId().equals(first.get(1).jobId()))
+				.findFirst().orElseThrow();
+		assertEquals(3, statuses.size());
+		assertEquals(List.of(revised.get(0).jobId()), testStatus.dependsOn());
+	}
+
+	@Test
+	void stepStatusesReportWhetherAJobIsAssignedToARunner() {
+		var creation = new PipelineJobCreationService(store, event -> { }, Clock.fixed(NOW, ZoneOffset.UTC))
+				.createJobs(pipeline(SOURCE));
+		var assigned = creation.jobs().get(0).jobId();
+		var unassigned = creation.jobs().get(1).jobId();
+		store.update(assigned, job -> { job.queue(NOW.plusSeconds(1)); job.assign(RUNNER); return job.status(); });
+		store.update(unassigned, job -> { job.queue(NOW.plusSeconds(1)); return job.status(); });
+
+		var statuses = freshStore().findPipelineStepStatuses(PIPELINE_ID, SOURCE);
+
+		assertEquals(List.of(JobStatus.QUEUED, JobStatus.QUEUED),
+				statuses.stream().map(JobStore.PipelineStepStatus::status).toList());
+		assertEquals(List.of(true, false), statuses.stream().map(JobStore.PipelineStepStatus::runnerAssigned).toList());
+	}
+
+	@Test
 	void aJobRecordedOutsideAPipelineGetsItsDependenciesWhenItIsLinked() {
 		var test = new PipelineStep("test", new ExecutionDefinition(List.of("mvn", "test"), "."), List.of("build"));
 		var pipeline = new Pipeline(PIPELINE_ID, SOURCE, List.of(
@@ -387,9 +420,14 @@ class JdbcJobStoreTest {
 		assertEquals(List.of("ACCEPTED:CREATED", "ACCEPTED:CREATED", "STARTED:RUNNING", "SUCCEEDED:SUCCEEDED"), observed);
 	}
 
+	/** Each step's recorded dependencies, as the step names of the Jobs they identify. */
 	private List<List<String>> dependencies(JdbcJobStore source) {
-		return source.findPipelineStepStatuses(PIPELINE_ID, SOURCE).stream()
-				.map(JobStore.PipelineStepStatus::dependsOn).toList();
+		var statuses = source.findPipelineStepStatuses(PIPELINE_ID, SOURCE);
+		return statuses.stream().map(status -> status.dependsOn().stream()
+				.map(dependency -> statuses.stream().map(JobStore.PipelineStepStatus::reference)
+						.filter(reference -> reference.jobId().equals(dependency))
+						.findFirst().orElseThrow().stepName())
+				.toList()).toList();
 	}
 
 	private void assertRefused(String statement, JobId id) {

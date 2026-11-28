@@ -4,8 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.sql.Types;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import javax.sql.DataSource;
 
@@ -25,8 +27,10 @@ import io.zeroyaml.controlplane.PostgresTestContainer;
 
 /**
  * Proves that {@code V4__add_step_dependencies_and_skipped_jobs.sql} gives Jobs
- * recorded before it the strict step order they were executed in. The migration
- * runs in its own schema, so the shared test database is left untouched.
+ * recorded before it the strict order they were executed in: each Job depends on
+ * exactly the Jobs recorded before it in its run, in (step_position, id) order.
+ * The migration runs in its own schema, so the shared test database is left
+ * untouched.
  */
 @JdbcTest
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
@@ -51,27 +55,49 @@ class StepDependencyMigrationTest {
 	}
 
 	@Test
-	void eachRecordedStepDependsOnEveryStepRecordedBeforeItInItsRun() {
+	void eachRecordedJobDependsOnExactlyTheJobsRecordedBeforeItInItsRun() {
 		var run = insertRun("7c1f8f6e-1a5d-4c55-8f0f-6f1d2f3c4b5a");
 		var otherRun = insertRun("9a3b7c2d-4e5f-4a1b-8c9d-0e1f2a3b4c5d");
 		var build = insertJob(run, "build", 1, "00000000-0000-0000-0000-000000000001");
-		var test = insertJob(run, "test", 2, "00000000-0000-0000-0000-000000000002");
-		// An earlier plan recorded the same step again; it must not depend on itself.
-		var replannedTest = insertJob(run, "test", 2, "00000000-0000-0000-0000-000000000003");
-		var packaging = insertJob(run, "package", 3, "00000000-0000-0000-0000-000000000004");
-		var alone = insertJob(otherRun, "build", 1, "00000000-0000-0000-0000-000000000005");
-		var direct = insertJob(null, null, null, "00000000-0000-0000-0000-000000000006");
+		// Another plan recorded the same step at the same position. Under V3 it waited for
+		// the first build, so it must depend on that Job, even though it shares the name.
+		var replannedBuild = insertJob(run, "build", 1, "00000000-0000-0000-0000-000000000002");
+		var test = insertJob(run, "test", 2, "00000000-0000-0000-0000-000000000003");
+		var replannedTest = insertJob(run, "test", 2, "00000000-0000-0000-0000-000000000004");
+		var packaging = insertJob(run, "package", 3, "00000000-0000-0000-0000-000000000005");
+		var alone = insertJob(otherRun, "build", 1, "00000000-0000-0000-0000-000000000006");
+		var direct = insertJob(null, null, null, "00000000-0000-0000-0000-000000000007");
 
 		flyway("4").migrate();
 
-		assertEquals("[]", dependencies(build));
-		assertEquals("[\"build\"]", dependencies(test));
-		assertEquals("[\"build\"]", dependencies(replannedTest));
-		assertEquals("[\"build\", \"test\"]", dependencies(packaging));
-		assertEquals("[]", dependencies(alone));
+		assertEquals(jsonArray(), dependencies(build));
+		assertEquals(jsonArray(build), dependencies(replannedBuild));
+		assertEquals(jsonArray(build, replannedBuild), dependencies(test));
+		assertEquals(jsonArray(build, replannedBuild, test), dependencies(replannedTest));
+		assertEquals(jsonArray(build, replannedBuild, test, replannedTest), dependencies(packaging));
+		assertEquals(jsonArray(), dependencies(alone));
 		assertNull(dependencies(direct));
 		assertEquals(List.of("CREATED"), jdbc.sql("SELECT DISTINCT status FROM " + SCHEMA + ".job")
 				.query(String.class).list());
+	}
+
+	@Test
+	void twoPlansThatOrderTheSameStepsDifferentlyInOneRunGetNoCircularDependencies() {
+		var run = insertRun("7c1f8f6e-1a5d-4c55-8f0f-6f1d2f3c4b5a");
+		// Plan 1 is build, test; plan 2 is test, build. A backfill by step name would make
+		// build and test depend on each other.
+		var firstBuild = insertJob(run, "build", 1, "00000000-0000-0000-0000-000000000001");
+		var firstTest = insertJob(run, "test", 2, "00000000-0000-0000-0000-000000000002");
+		var secondTest = insertJob(run, "test", 1, "00000000-0000-0000-0000-000000000003");
+		var secondBuild = insertJob(run, "build", 2, "00000000-0000-0000-0000-000000000004");
+
+		flyway("4").migrate();
+
+		// V3 order is (step_position, id); each Job depends only on Jobs before it.
+		assertEquals(jsonArray(), dependencies(firstBuild));
+		assertEquals(jsonArray(firstBuild), dependencies(secondTest));
+		assertEquals(jsonArray(firstBuild, secondTest), dependencies(firstTest));
+		assertEquals(jsonArray(firstBuild, secondTest, firstTest), dependencies(secondBuild));
 	}
 
 	private Flyway flyway(String target) {
@@ -100,6 +126,11 @@ class StepDependencyMigrationTest {
 				.param("position", position, Types.INTEGER)
 				.update();
 		return UUID.fromString(id);
+	}
+
+	/** The text form PostgreSQL gives a JSONB array of the identities, in the given order. */
+	private static String jsonArray(UUID... ids) {
+		return Arrays.stream(ids).map(id -> "\"" + id + "\"").collect(Collectors.joining(", ", "[", "]"));
 	}
 
 	private String dependencies(UUID id) {

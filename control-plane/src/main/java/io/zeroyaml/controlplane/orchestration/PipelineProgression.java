@@ -2,8 +2,15 @@ package io.zeroyaml.controlplane.orchestration;
 
 import java.time.Clock;
 import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import io.grpc.Status;
 import org.slf4j.Logger;
@@ -45,6 +52,12 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * class again. A failed, cancelled, or skipped step affects only the steps that
  * depend on it, directly or transitively; independent steps keep running.</p>
  *
+ * <p>A queued Job without a Runner assignment is checked against its recorded
+ * dependencies again before every dispatch, because a revised plan can add a
+ * dependency while it waits for a Runner. It waits again when that dependency is
+ * pending, and it is cancelled, together with the skips of its dependents, when
+ * the dependency ended without success.</p>
+ *
  * <h2>Dispatch</h2>
  *
  * <p>A step is queued, a Runner is selected, and the Job is assigned to that
@@ -67,7 +80,10 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * </ul>
  *
  * <p>When no Runner is eligible, the Job stays queued without an assignment.
- * The next call for the pipeline selects again.</p>
+ * The next call for the pipeline selects again. One call attempts each Job at
+ * most once, and a retry scan advances each pipeline run at most once, however
+ * many of its Jobs are queued, so a Runner that keeps rejecting dispatches costs
+ * one attempt per Job per scan.</p>
  */
 @Component
 class PipelineProgression {
@@ -87,34 +103,47 @@ class PipelineProgression {
 		this.clock = Objects.requireNonNull(clock, "clock must not be null");
 	}
 
-	/** Reconciles a bounded page of queued Jobs, including after a process restart. */
+	/**
+	 * Reconciles a bounded page of queued Jobs, including after a process restart.
+	 *
+	 * <p>Advancing a run already dispatches every ready step of it, so the page is
+	 * reduced to its distinct runs first and each run is advanced once. A Job left
+	 * queued by that attempt is retried by the next scan, not again in this one.</p>
+	 */
 	void retryQueued() {
 		var pending = jobs.findQueuedUnassignedAfter(retryCursor);
 		if (pending.isEmpty()) {
 			retryCursor = null;
 			return;
 		}
+		var runs = new LinkedHashSet<PipelineRun>();
 		for (var id : pending) {
 			try {
-				advanceAfter(id);
+				runOf(id).ifPresent(runs::add);
 			} catch (RuntimeException ex) {
 				log.error("Could not retry queued job {}", id.value(), ex);
-			} finally {
-				retryCursor = id;
 			}
 		}
+		for (var run : runs) {
+			try {
+				advance(run.pipelineId(), run.source());
+			} catch (RuntimeException ex) {
+				log.error("Could not retry queued jobs of pipeline {} at {}", run.pipelineId().value(),
+						run.source().revision(), ex);
+			}
+		}
+		retryCursor = pending.getLast();
 	}
 
 	/** Advances the pipeline that the completed Job belongs to, if it belongs to one. */
 	void advanceAfter(JobId completedJob) {
 		Objects.requireNonNull(completedJob, "completedJob must not be null");
-		var job = jobs.find(completedJob);
-		if (job.isEmpty()) {
-			return;
-		}
-		var source = job.get().repository();
-		jobs.findPipelineJob(completedJob)
-				.ifPresent(reference -> advance(reference.pipelineId(), source));
+		runOf(completedJob).ifPresent(run -> advance(run.pipelineId(), run.source()));
+	}
+
+	private Optional<PipelineRun> runOf(JobId jobId) {
+		return jobs.find(jobId).flatMap(job -> jobs.findPipelineJob(jobId)
+				.map(reference -> new PipelineRun(reference.pipelineId(), job.repository())));
 	}
 
 	/**
@@ -124,43 +153,64 @@ class PipelineProgression {
 	 * skippable, so the schedule is computed again until a pass abandons nothing.
 	 * An abandoned Job is cancelled, or has already left the queue through a
 	 * concurrent status report; either way it is never dispatched again, which
-	 * bounds the passes by the number of steps.</p>
+	 * bounds the passes by the number of steps. A Job attempted in an earlier pass
+	 * is not attempted again: one that stayed queued waits for the next call.
+	 * Withdrawals are recorded together with the skips, so the same pass already
+	 * accounts for them.</p>
 	 */
 	void advance(PipelineId pipelineId, RepositoryReference source) {
 		Objects.requireNonNull(pipelineId, "pipelineId must not be null");
 		Objects.requireNonNull(source, "source must not be null");
 
+		var attempted = new HashSet<JobId>();
 		var abandoned = true;
 		while (abandoned) {
-			abandoned = advanceOnce(pipelineId, source);
+			abandoned = advanceOnce(pipelineId, source, attempted);
 		}
 	}
 
 	/** Returns true when a dispatch was abandoned, so the schedule must be computed again. */
-	private boolean advanceOnce(PipelineId pipelineId, RepositoryReference source) {
+	private boolean advanceOnce(PipelineId pipelineId, RepositoryReference source, Set<JobId> attempted) {
 		var steps = jobs.findPipelineStepStatuses(pipelineId, source);
 		if (steps.isEmpty()) {
 			return false;
 		}
 		var schedule = PipelineSchedule.of(steps.stream()
-				.map(step -> new PipelineSchedule.StepState(step.reference().stepName(), step.dependsOn(), step.status()))
+				.map(step -> new PipelineSchedule.StepState(step.reference().jobId(), step.dependsOn(), step.status(),
+						step.runnerAssigned()))
 				.toList());
 		var decisions = schedule.decisions();
+		var stepsByJob = steps.stream().map(JobStore.PipelineStepStatus::reference)
+				.collect(Collectors.toMap(PipelineJobReference::jobId, Function.identity()));
 
 		for (var index = 0; index < steps.size(); index++) {
-			if (decisions.get(index) instanceof StepDecision.Skip skip) {
-				skip(steps.get(index).reference(), skip.unsuccessfulDependencies());
+			var step = steps.get(index).reference();
+			switch (decisions.get(index)) {
+				case StepDecision.Skip skip -> skip(step, describe(skip.unsuccessfulDependencies(), stepsByJob));
+				case StepDecision.Withdraw withdraw ->
+						withdraw(step, describe(withdraw.unsuccessfulDependencies(), stepsByJob));
+				default -> {
+					// Handled below, after every skip and withdrawal is recorded.
+				}
 			}
 		}
 		var abandoned = false;
 		for (var index = 0; index < steps.size(); index++) {
 			var step = steps.get(index).reference();
 			switch (decisions.get(index)) {
-				case StepDecision.Ready ready -> abandoned |= !dispatch(step);
+				case StepDecision.Ready ready -> {
+					if (attempted.add(step.jobId())) {
+						abandoned |= !dispatch(step);
+					}
+				}
 				case StepDecision.Blocked blocked -> log.debug(
 						"Job {} (pipeline {} step {} '{}') waits for {}", step.jobId().value(),
-						step.pipelineId().value(), step.position(), step.stepName(), blocked.waitingOn());
+						step.pipelineId().value(), step.position(), step.stepName(),
+						describe(blocked.waitingOn(), stepsByJob));
 				case StepDecision.Skip skip -> {
+					// Recorded above, before any dispatch.
+				}
+				case StepDecision.Withdraw withdraw -> {
 					// Recorded above, before any dispatch.
 				}
 				case StepDecision.Running running -> {
@@ -172,7 +222,7 @@ class PipelineProgression {
 			}
 		}
 		if (!abandoned && schedule.isComplete()) {
-			logFinished(pipelineId, steps, decisions);
+			logFinished(pipelineId, source);
 		}
 		return abandoned;
 	}
@@ -260,6 +310,26 @@ class PipelineProgression {
 		return false;
 	}
 
+	/**
+	 * Cancels a queued Job whose revised dependencies can no longer succeed. It is
+	 * cancelled only while still queued without a Runner: an assignment recorded
+	 * meanwhile means it may have been sent, and its Runner's reports decide it.
+	 */
+	private void withdraw(PipelineJobReference step, List<String> unsuccessfulDependencies) {
+		var withdrawn = jobs.update(step.jobId(), job -> {
+			if (job.status() != JobStatus.QUEUED || job.runnerAssignment().isPresent()) {
+				return false;
+			}
+			job.cancel(clock.instant());
+			return true;
+		}).orElse(false);
+		if (withdrawn) {
+			log.info("Job {} (pipeline {} step {} '{}') is cancelled before dispatch because its dependencies {} "
+							+ "did not succeed", step.jobId().value(), step.pipelineId().value(), step.position(),
+					step.stepName(), unsuccessfulDependencies);
+		}
+	}
+
 	private void skip(PipelineJobReference step, List<String> unsuccessfulDependencies) {
 		var skipped = jobs.update(step.jobId(), job -> {
 			if (job.status() != JobStatus.CREATED) {
@@ -275,19 +345,37 @@ class PipelineProgression {
 		}
 	}
 
-	private static void logFinished(PipelineId pipelineId, List<JobStore.PipelineStepStatus> steps,
-			List<StepDecision> decisions) {
-		var counts = new EnumMap<JobStatus, Integer>(JobStatus.class);
-		for (var index = 0; index < steps.size(); index++) {
-			// A step decided as skipped in this pass is recorded as skipped already.
-			var status = decisions.get(index) instanceof StepDecision.Skip ? JobStatus.SKIPPED : steps.get(index).status();
-			counts.merge(status, 1, Integer::sum);
+	/** Names dependencies for logs by step name and Job identity; one run can hold several Jobs per step name. */
+	private static List<String> describe(List<JobId> dependencies, Map<JobId, PipelineJobReference> steps) {
+		return dependencies.stream().map(dependency -> {
+			var step = steps.get(dependency);
+			return step == null
+					? "unrecorded job " + dependency.value()
+					: "'" + step.stepName() + "' (job " + dependency.value() + ")";
+		}).toList();
+	}
+
+	/**
+	 * Logs the recorded outcome of a run that has nothing left to execute. The
+	 * statuses are read again instead of derived from the decisions, because a skip
+	 * or withdrawal is not recorded when its Job changed concurrently.
+	 */
+	private void logFinished(PipelineId pipelineId, RepositoryReference source) {
+		var statuses = jobs.findPipelineStepStatuses(pipelineId, source).stream()
+				.map(JobStore.PipelineStepStatus::status).toList();
+		if (!statuses.stream().allMatch(JobStatus::isTerminal)) {
+			// A Job changed concurrently and is still open; its completion calls this class again.
+			return;
 		}
+		var counts = new EnumMap<JobStatus, Integer>(JobStatus.class);
+		statuses.forEach(status -> counts.merge(status, 1, Integer::sum));
 		log.info("Pipeline {} finished: {} steps, {} succeeded, {} failed, {} cancelled, {} skipped",
-				pipelineId.value(), steps.size(), counts.getOrDefault(JobStatus.SUCCEEDED, 0),
+				pipelineId.value(), statuses.size(), counts.getOrDefault(JobStatus.SUCCEEDED, 0),
 				counts.getOrDefault(JobStatus.FAILED, 0), counts.getOrDefault(JobStatus.CANCELLED, 0),
 				counts.getOrDefault(JobStatus.SKIPPED, 0));
 	}
+
+	private record PipelineRun(PipelineId pipelineId, RepositoryReference source) { }
 
 	private sealed interface Claim {
 

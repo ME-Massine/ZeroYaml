@@ -97,23 +97,29 @@ and acts on each decision:
 | Decision | Action |
 | --- | --- |
 | `Skip` | Record the Job as `SKIPPED` and log the dependencies that did not succeed. |
+| `Withdraw` | Record the queued, unassigned Job as `CANCELLED` and log the dependencies that did not succeed. |
 | `Ready`, Job `CREATED` or `QUEUED` without an assignment | Dispatch the step. |
 | `Ready`, Job `QUEUED` with an assignment | Nothing; the dispatch outcome is still open. |
 | `Blocked` | Nothing; the completion of a pending dependency runs progression again. |
 | `Running` or `Settled` | Nothing. |
 
-Skips are recorded first and dispatches follow, both in step order. Every ready
-step is dispatched in the same call, so steps that do not depend on each other
-run in parallel when Runner capacity allows. When a dispatch is abandoned, its
-Job is cancelled and the schedule is computed again, so the steps that depend
-on it are skipped in the same call.
+Skips and withdrawals are recorded first and dispatches follow, both in step
+order. A queued Job without an assignment is decided from its recorded
+dependencies like a created one, so a dependency that a revised plan added
+while it waited for a Runner is respected. Every ready step is dispatched in the
+same call, so steps that do not depend on each other run in parallel when Runner
+capacity allows. When a dispatch is abandoned, its Job is cancelled and the
+schedule is computed again, so the steps that depend on it are skipped in the
+same call. A Job already attempted in that call is not attempted again.
 
 A step is therefore dispatched only after every step it depends on
 `SUCCEEDED`, and a failed, cancelled, or skipped step stops only the steps that
 depend on it. For the inferred Maven pipeline, where `test` depends on `build`,
 this is the same order as before #170. When nothing is left to execute, the
 pipeline is logged as finished with the number of succeeded, failed,
-cancelled, and skipped steps. Running progression twice dispatches nothing
+cancelled, and skipped steps. The counts come from the recorded statuses, read
+again after the skips, and nothing is logged while a Job that changed
+concurrently is still open. Running progression twice dispatches nothing
 twice and skips nothing twice.
 
 Progression runs after a push, and after `JobExecutionStatusRecorder` commits a
@@ -129,7 +135,10 @@ and the selection is recorded as the Job's assignment. When no Runner is
 available, the Job stays `QUEUED` without an assignment and a warning is
 logged. A bounded scan runs at five-second intervals and retries unassigned
 queued Jobs, including after a Control Plane restart; a redelivered push also
-retries them. Paging and other work can delay a retry beyond one interval.
+retries them. The scan reduces its page to distinct pipeline runs and advances
+each run once, so a Runner that keeps answering unavailable costs one dispatch
+attempt per queued Job per scan; Jobs still queued afterwards wait for the next
+scan. Paging and other work can delay a retry beyond one interval.
 
 GitHub rate-limit responses schedule up to two retries of the push, with at
 least one minute of delay and exponential backoff. Numeric `Retry-After` and

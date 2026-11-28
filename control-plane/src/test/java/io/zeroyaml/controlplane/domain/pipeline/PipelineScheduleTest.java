@@ -12,13 +12,17 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import io.zeroyaml.controlplane.domain.job.JobId;
 import io.zeroyaml.controlplane.domain.job.JobStatus;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule.StepDecision;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule.StepState;
@@ -88,10 +92,10 @@ class PipelineScheduleTest {
 	}
 
 	@Test
-	void reportsQueuedRunningAndTerminalStepsAsTheyAre() {
+	void reportsAssignedRunningAndTerminalStepsAsTheyAre() {
 		var schedule = PipelineSchedule.of(List.of(
-				step("queued", QUEUED),
-				step("running", RUNNING),
+				assigned("queued", QUEUED),
+				assigned("running", RUNNING),
 				step("succeeded", SUCCEEDED),
 				step("failed", FAILED),
 				step("cancelled", CANCELLED),
@@ -103,15 +107,37 @@ class PipelineScheduleTest {
 	}
 
 	@Test
-	void aQueuedStepStaysReadyWhateverItsDependenciesShow() {
-		// Queuing happens only after the dependencies succeeded, so a queued Job is never revisited.
-		var schedule = PipelineSchedule.of(List.of(step("build", FAILED), step("test", QUEUED, "build")));
+	void aQueuedStepWithoutRunnerIsReadyOnlyWhenItsDependenciesSucceeded() {
+		var released = PipelineSchedule.of(List.of(step("build", SUCCEEDED), step("test", QUEUED, "build")));
+		assertEquals(READY, released.decisions().get(1));
+
+		// A revised plan added build as a dependency while test waited for a Runner.
+		var waiting = PipelineSchedule.of(List.of(step("build", RUNNING), step("test", QUEUED, "build")));
+		assertEquals(blocked("build"), waiting.decisions().get(1));
+		assertFalse(waiting.isComplete());
+	}
+
+	@Test
+	void aQueuedStepWithoutRunnerWhoseDependencyEndedWithoutSuccessIsWithdrawnAndSkipsItsDependents() {
+		var schedule = PipelineSchedule.of(List.of(
+				step("build", FAILED),
+				step("test", QUEUED, "build"),
+				step("package", CREATED, "test")));
+
+		assertEquals(List.of(settled(FAILED), withdraw("build"), skip("test")), schedule.decisions());
+		assertTrue(schedule.isComplete());
+	}
+
+	@Test
+	void aQueuedStepAssignedToARunnerIsNotRevisitedWhateverItsDependenciesShow() {
+		// The Runner may already have received it, so only the Runner's reports decide it now.
+		var schedule = PipelineSchedule.of(List.of(step("build", FAILED), assigned("test", QUEUED, "build")));
 
 		assertEquals(READY, schedule.decisions().get(1));
 	}
 
 	@Test
-	void aDependencyThatNamesNoRecordedStepCanNeverSucceed() {
+	void aDependencyThatNamesNoRecordedJobCanNeverSucceed() {
 		var schedule = PipelineSchedule.of(List.of(
 				step("build", SUCCEEDED),
 				step("test", CREATED, "build", "missing")));
@@ -120,24 +146,37 @@ class PipelineScheduleTest {
 	}
 
 	@Test
-	void aStepRecordedTwiceSatisfiesADependencyOnlyWhenEveryRecordSucceeded() {
-		var pending = PipelineSchedule.of(List.of(
-				step("build", SUCCEEDED),
-				step("build", RUNNING),
-				step("test", CREATED, "build")));
-		assertEquals(blocked("build"), pending.decisions().get(2));
+	void aDependencyIsSatisfiedByItsOwnJobWhateverOtherJobsShareTheStepName() {
+		// Two plans recorded a build Job each; test depends on the replacement only.
+		var schedule = PipelineSchedule.of(List.of(
+				step("build#1", RUNNING),
+				step("build#2", SUCCEEDED),
+				step("test", CREATED, "build#2")));
 
-		var failed = PipelineSchedule.of(List.of(
-				step("build", SUCCEEDED),
-				step("build", FAILED),
-				step("test", CREATED, "build")));
-		assertEquals(skip("build"), failed.decisions().get(2));
+		assertEquals(READY, schedule.decisions().get(2));
+	}
 
-		var succeeded = PipelineSchedule.of(List.of(
-				step("build", SUCCEEDED),
-				step("build", SUCCEEDED),
-				step("test", CREATED, "build")));
-		assertEquals(READY, succeeded.decisions().get(2));
+	@Test
+	void plansThatOrderTheSameStepsDifferentlyDoNotWaitForEachOther() {
+		// The first plan made build#1 depend on test; the revised plan made test depend on
+		// the replacement build#2. Resolved by name, build#1 and test would wait for each other.
+		var replacementPending = PipelineSchedule.of(List.of(
+				step("build#1", CREATED, "test"),
+				step("build#2", CREATED),
+				step("test", CREATED, "build#2")));
+		assertEquals(List.of(blocked("test"), READY, blocked("build#2")), replacementPending.decisions());
+
+		var replacementSucceeded = PipelineSchedule.of(List.of(
+				step("build#1", CREATED, "test"),
+				step("build#2", SUCCEEDED),
+				step("test", CREATED, "build#2")));
+		assertEquals(List.of(blocked("test"), settled(SUCCEEDED), READY), replacementSucceeded.decisions());
+
+		var testSucceeded = PipelineSchedule.of(List.of(
+				step("build#1", CREATED, "test"),
+				step("build#2", SUCCEEDED),
+				step("test", SUCCEEDED, "build#2")));
+		assertEquals(READY, testSucceeded.decisions().get(0));
 	}
 
 	@Test
@@ -158,7 +197,7 @@ class PipelineScheduleTest {
 	}
 
 	@Test
-	void aRunIsCompleteOnceEveryStepIsSettledOrSkipped() {
+	void aRunIsCompleteOnceEveryStepIsSettledSkippedOrWithdrawn() {
 		assertTrue(PipelineSchedule.of(diamond(SUCCEEDED, SUCCEEDED, SUCCEEDED, SUCCEEDED)).isComplete());
 		assertTrue(PipelineSchedule.of(diamond(SUCCEEDED, FAILED, SUCCEEDED, CREATED)).isComplete());
 		assertFalse(PipelineSchedule.of(diamond(SUCCEEDED, FAILED, RUNNING, CREATED)).isComplete());
@@ -167,18 +206,20 @@ class PipelineScheduleTest {
 	}
 
 	@Test
-	void copiesItsInputAndRejectsMissingValues() {
-		var dependencies = new ArrayList<>(List.of("build"));
-		var state = new StepState("test", dependencies, CREATED);
-		dependencies.add("lint");
+	void copiesItsInputAndRejectsMissingOrRepeatedValues() {
+		var dependencies = new ArrayList<>(List.of(id("build")));
+		var state = new StepState(id("test"), dependencies, CREATED, false);
+		dependencies.add(id("lint"));
 
-		assertEquals(List.of("build"), state.dependsOn());
+		assertEquals(List.of(id("build")), state.dependsOn());
 		assertThrows(UnsupportedOperationException.class,
 				() -> PipelineSchedule.of(List.of(step("build", CREATED))).decisions().add(READY));
 		assertThrows(NullPointerException.class, () -> PipelineSchedule.of(null));
-		assertThrows(NullPointerException.class, () -> new StepState(null, List.of(), CREATED));
-		assertThrows(NullPointerException.class, () -> new StepState("build", null, CREATED));
-		assertThrows(NullPointerException.class, () -> new StepState("build", List.of(), null));
+		assertThrows(NullPointerException.class, () -> new StepState(null, List.of(), CREATED, false));
+		assertThrows(NullPointerException.class, () -> new StepState(id("build"), null, CREATED, false));
+		assertThrows(NullPointerException.class, () -> new StepState(id("build"), List.of(), null, false));
+		assertThrows(IllegalArgumentException.class,
+				() -> PipelineSchedule.of(List.of(step("build", CREATED), step("build", SUCCEEDED))));
 	}
 
 	private static List<StepState> diamond(JobStatus build, JobStatus unit, JobStatus integration,
@@ -190,16 +231,33 @@ class PipelineScheduleTest {
 				step("package", packaging, "unit", "integration"));
 	}
 
-	private static StepState step(String name, JobStatus status, String... dependsOn) {
-		return new StepState(name, List.of(dependsOn), status);
+	/** A step whose Job is not assigned to a Runner; {@code job} and its dependencies are keys for {@link #id}. */
+	private static StepState step(String job, JobStatus status, String... dependsOn) {
+		return new StepState(id(job), ids(dependsOn), status, false);
+	}
+
+	private static StepState assigned(String job, JobStatus status, String... dependsOn) {
+		return new StepState(id(job), ids(dependsOn), status, true);
+	}
+
+	private static JobId id(String key) {
+		return new JobId(UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)));
+	}
+
+	private static List<JobId> ids(String... keys) {
+		return Arrays.stream(keys).map(PipelineScheduleTest::id).toList();
 	}
 
 	private static StepDecision blocked(String... waitingOn) {
-		return new StepDecision.Blocked(List.of(waitingOn));
+		return new StepDecision.Blocked(ids(waitingOn));
 	}
 
 	private static StepDecision skip(String... unsuccessful) {
-		return new StepDecision.Skip(List.of(unsuccessful));
+		return new StepDecision.Skip(ids(unsuccessful));
+	}
+
+	private static StepDecision withdraw(String... unsuccessful) {
+		return new StepDecision.Withdraw(ids(unsuccessful));
 	}
 
 	private static StepDecision settled(JobStatus status) {

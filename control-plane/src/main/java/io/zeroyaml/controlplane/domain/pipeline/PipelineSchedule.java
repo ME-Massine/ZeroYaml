@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
+import io.zeroyaml.controlplane.domain.job.JobId;
 import io.zeroyaml.controlplane.domain.job.JobStatus;
 
 /**
@@ -20,27 +21,36 @@ import io.zeroyaml.controlplane.domain.job.JobStatus;
  *
  * <h2>Rules</h2>
  *
+ * <p>A step is <em>waiting</em> while its Job is created, or queued without a
+ * Runner assignment: nothing has been sent to a Runner yet, so its dependencies
+ * still decide whether it may start. A revised plan can change the dependencies
+ * of a Job that is already queued, which is why a queued Job is checked again
+ * until it is assigned.</p>
+ *
  * <ul>
- *   <li>A created step is {@link StepDecision.Ready} only when every step it
+ *   <li>A waiting step is {@link StepDecision.Ready} only when every Job it
  *       depends on has succeeded. A step without dependencies is ready at once,
  *       so independent steps are ready together.</li>
- *   <li>A created step is {@link StepDecision.Skip} when at least one of its
- *       dependencies ended without success: it failed, was cancelled, was
- *       skipped, or is itself decided as skipped by this schedule. Skipping is
- *       therefore transitive. A dependency that names no recorded step can never
- *       succeed and is treated the same way.</li>
- *   <li>Any other created step is {@link StepDecision.Blocked} and names the
+ *   <li>A waiting step can never run when at least one of its dependencies ended
+ *       without success: it failed, was cancelled, was skipped, or can itself
+ *       never run by this schedule. This is therefore transitive. A dependency
+ *       that names no recorded Job of the run can never succeed and is treated
+ *       the same way. Such a created step is {@link StepDecision.Skip}; such a
+ *       queued step is {@link StepDecision.Withdraw}, because only a Job that
+ *       was never queued can be recorded as skipped.</li>
+ *   <li>Any other waiting step is {@link StepDecision.Blocked} and names the
  *       dependencies it still waits for.</li>
- *   <li>A queued step was already admitted and stays {@link StepDecision.Ready}
- *       until it is dispatched; a running step is
- *       {@link StepDecision.Running}; a terminal step is
+ *   <li>A queued step with a Runner assignment may already have been sent to
+ *       that Runner, so its dependencies are no longer consulted and it stays
+ *       {@link StepDecision.Ready} until the Runner reports it; a running step
+ *       is {@link StepDecision.Running}; a terminal step is
  *       {@link StepDecision.Settled}.</li>
  * </ul>
  *
- * <p>A dependency names a step, not a Job. When a run records more than one Job
- * for the same step name, for example after its plan changed, the dependency is
- * satisfied only when every one of them succeeded, and it ended without success
- * as soon as one of them did.</p>
+ * <p>A dependency names one Job: the Job that the plan recording the dependency
+ * created for the step it depends on. A Job of an earlier or later plan for the
+ * same step name never satisfies or blocks it, so plans recorded for the same
+ * run cannot make their Jobs wait for each other.</p>
  *
  * <p>Failure of one step never affects a step that does not depend on it,
  * directly or transitively; independent steps keep running.</p>
@@ -58,19 +68,22 @@ public final class PipelineSchedule {
 	 *
 	 * @param steps recorded steps of one run, in step order
 	 * @return the schedule, with one decision per supplied step
+	 * @throws IllegalArgumentException when two steps name the same Job
 	 */
 	public static PipelineSchedule of(List<StepState> steps) {
 		Objects.requireNonNull(steps, "steps must not be null");
 		var states = List.copyOf(steps);
-		var indexesByName = new HashMap<String, List<Integer>>();
+		var indexesByJob = new HashMap<JobId, Integer>();
 		for (var index = 0; index < states.size(); index++) {
-			indexesByName.computeIfAbsent(states.get(index).stepName(), name -> new ArrayList<>()).add(index);
+			if (indexesByJob.putIfAbsent(states.get(index).jobId(), index) != null) {
+				throw new IllegalArgumentException("Job " + states.get(index).jobId().value() + " is supplied twice");
+			}
 		}
 
-		var skipped = decideSkips(states, indexesByName);
+		var doomed = decideDoomed(states, indexesByJob);
 		var decisions = new ArrayList<StepDecision>(states.size());
 		for (var index = 0; index < states.size(); index++) {
-			decisions.add(decide(states, indexesByName, skipped, index));
+			decisions.add(decide(states, indexesByJob, doomed, index));
 		}
 		return new PipelineSchedule(decisions);
 	}
@@ -86,85 +99,85 @@ public final class PipelineSchedule {
 
 	/**
 	 * Indicates whether no step can run any more once the {@link StepDecision.Skip}
-	 * decisions are recorded: every step is settled or is to be skipped.
+	 * and {@link StepDecision.Withdraw} decisions are recorded: every step is
+	 * settled, is to be skipped, or is to be withdrawn.
 	 *
 	 * @return {@code true} when the run has nothing left to execute
 	 */
 	public boolean isComplete() {
-		return decisions.stream().allMatch(decision ->
-				decision instanceof StepDecision.Settled || decision instanceof StepDecision.Skip);
+		return decisions.stream().allMatch(decision -> decision instanceof StepDecision.Settled
+				|| decision instanceof StepDecision.Skip || decision instanceof StepDecision.Withdraw);
 	}
 
 	/**
-	 * Marks every created step that can never run. The loop repeats until nothing
-	 * changes, so skipping propagates whatever order the steps are supplied in.
-	 * Each pass skips at least one more step or ends, which bounds it by the
-	 * number of steps.
+	 * Marks every waiting step that can never run. The loop repeats until nothing
+	 * changes, so this propagates whatever order the steps are supplied in. Each
+	 * pass marks at least one more step or ends, which bounds it by the number of
+	 * steps.
 	 */
-	private static boolean[] decideSkips(List<StepState> states, Map<String, List<Integer>> indexesByName) {
-		var skipped = new boolean[states.size()];
+	private static boolean[] decideDoomed(List<StepState> states, Map<JobId, Integer> indexesByJob) {
+		var doomed = new boolean[states.size()];
 		var changed = true;
 		while (changed) {
 			changed = false;
 			for (var index = 0; index < states.size(); index++) {
 				var state = states.get(index);
-				if (state.status() != JobStatus.CREATED || skipped[index]) {
+				if (!state.isWaiting() || doomed[index]) {
 					continue;
 				}
 				for (var dependency : state.dependsOn()) {
-					if (outcomeOf(dependency, states, indexesByName, skipped) == DependencyOutcome.UNSUCCESSFUL) {
-						skipped[index] = true;
+					if (outcomeOf(dependency, states, indexesByJob, doomed) == DependencyOutcome.UNSUCCESSFUL) {
+						doomed[index] = true;
 						changed = true;
 						break;
 					}
 				}
 			}
 		}
-		return skipped;
+		return doomed;
 	}
 
-	private static StepDecision decide(List<StepState> states, Map<String, List<Integer>> indexesByName,
-			boolean[] skipped, int index) {
+	private static StepDecision decide(List<StepState> states, Map<JobId, Integer> indexesByJob,
+			boolean[] doomed, int index) {
 		var state = states.get(index);
-		return switch (state.status()) {
-			case CREATED -> {
-				var unsuccessful = new ArrayList<String>();
-				var pending = new ArrayList<String>();
-				for (var dependency : state.dependsOn()) {
-					switch (outcomeOf(dependency, states, indexesByName, skipped)) {
-						case UNSUCCESSFUL -> unsuccessful.add(dependency);
-						case PENDING -> pending.add(dependency);
-						case SUCCEEDED -> {
-							// Satisfied; nothing to wait for.
-						}
-					}
+		if (!state.isWaiting()) {
+			return switch (state.status()) {
+				case QUEUED -> new StepDecision.Ready();
+				case RUNNING -> new StepDecision.Running();
+				case SUCCEEDED, FAILED, CANCELLED, SKIPPED -> new StepDecision.Settled(state.status());
+				case CREATED -> throw new IllegalStateException("a created step is always waiting");
+			};
+		}
+		var unsuccessful = new ArrayList<JobId>();
+		var pending = new ArrayList<JobId>();
+		for (var dependency : state.dependsOn()) {
+			switch (outcomeOf(dependency, states, indexesByJob, doomed)) {
+				case UNSUCCESSFUL -> unsuccessful.add(dependency);
+				case PENDING -> pending.add(dependency);
+				case SUCCEEDED -> {
+					// Satisfied; nothing to wait for.
 				}
-				if (skipped[index]) {
-					yield new StepDecision.Skip(unsuccessful);
-				}
-				yield pending.isEmpty() ? new StepDecision.Ready() : new StepDecision.Blocked(pending);
 			}
-			case QUEUED -> new StepDecision.Ready();
-			case RUNNING -> new StepDecision.Running();
-			case SUCCEEDED, FAILED, CANCELLED, SKIPPED -> new StepDecision.Settled(state.status());
-		};
+		}
+		if (doomed[index]) {
+			return state.status() == JobStatus.CREATED
+					? new StepDecision.Skip(unsuccessful)
+					: new StepDecision.Withdraw(unsuccessful);
+		}
+		return pending.isEmpty() ? new StepDecision.Ready() : new StepDecision.Blocked(pending);
 	}
 
-	private static DependencyOutcome outcomeOf(String dependency, List<StepState> states,
-			Map<String, List<Integer>> indexesByName, boolean[] skipped) {
-		var indexes = indexesByName.get(dependency);
-		if (indexes == null) {
+	private static DependencyOutcome outcomeOf(JobId dependency, List<StepState> states,
+			Map<JobId, Integer> indexesByJob, boolean[] doomed) {
+		var index = indexesByJob.get(dependency);
+		if (index == null || doomed[index]) {
 			return DependencyOutcome.UNSUCCESSFUL;
 		}
-		var allSucceeded = true;
-		for (var index : indexes) {
-			var status = states.get(index).status();
-			if (skipped[index] || status.isTerminal() && status != JobStatus.SUCCEEDED) {
-				return DependencyOutcome.UNSUCCESSFUL;
-			}
-			allSucceeded &= status == JobStatus.SUCCEEDED;
+		var status = states.get(index).status();
+		if (status == JobStatus.SUCCEEDED) {
+			return DependencyOutcome.SUCCEEDED;
 		}
-		return allSucceeded ? DependencyOutcome.SUCCEEDED : DependencyOutcome.PENDING;
+		return status.isTerminal() ? DependencyOutcome.UNSUCCESSFUL : DependencyOutcome.PENDING;
 	}
 
 	private enum DependencyOutcome {
@@ -174,20 +187,26 @@ public final class PipelineSchedule {
 	}
 
 	/**
-	 * Recorded state of one step of a run: its name, the names of the steps it
-	 * depends on, and the status of the Job that executes it.
+	 * Recorded state of one step of a run: the Job that executes it, the Jobs it
+	 * depends on, the Job's status, and whether the Job is assigned to a Runner.
 	 *
-	 * @param stepName name of the step
-	 * @param dependsOn names of the steps that must succeed first; copied defensively
+	 * @param jobId Job executing the step; unique within one schedule
+	 * @param dependsOn Jobs that must succeed first; copied defensively
 	 * @param status current status of the step's Job
+	 * @param runnerAssigned whether the step's Job records a Runner assignment
 	 */
-	public record StepState(String stepName, List<String> dependsOn, JobStatus status) {
+	public record StepState(JobId jobId, List<JobId> dependsOn, JobStatus status, boolean runnerAssigned) {
 
 		public StepState {
-			Objects.requireNonNull(stepName, "stepName must not be null");
+			Objects.requireNonNull(jobId, "jobId must not be null");
 			Objects.requireNonNull(dependsOn, "dependsOn must not be null");
 			dependsOn = List.copyOf(dependsOn);
 			Objects.requireNonNull(status, "status must not be null");
+		}
+
+		/** Nothing was sent to a Runner yet, so the dependencies still decide whether the step may start. */
+		private boolean isWaiting() {
+			return status == JobStatus.CREATED || status == JobStatus.QUEUED && !runnerAssigned;
 		}
 	}
 
@@ -195,8 +214,8 @@ public final class PipelineSchedule {
 	public sealed interface StepDecision {
 
 		/**
-		 * Every dependency succeeded: the step's Job may be dispatched now, or, when
-		 * it is already queued, its dispatch is still open.
+		 * The step's Job may be dispatched now: every dependency succeeded, or the
+		 * Job is already assigned to a Runner and its dispatch is still open.
 		 */
 		record Ready() implements StepDecision { }
 
@@ -205,7 +224,7 @@ public final class PipelineSchedule {
 		 *
 		 * @param waitingOn the dependencies still pending, in the step's dependency order
 		 */
-		record Blocked(List<String> waitingOn) implements StepDecision {
+		record Blocked(List<JobId> waitingOn) implements StepDecision {
 
 			public Blocked {
 				waitingOn = List.copyOf(waitingOn);
@@ -213,15 +232,31 @@ public final class PipelineSchedule {
 		}
 
 		/**
-		 * The step can never run and its Job is to be recorded as
+		 * The created step can never run and its Job is to be recorded as
 		 * {@link JobStatus#SKIPPED}.
 		 *
 		 * @param unsuccessfulDependencies the dependencies that ended without success or name no
-		 *        recorded step, in the step's dependency order
+		 *        recorded Job, in the step's dependency order
 		 */
-		record Skip(List<String> unsuccessfulDependencies) implements StepDecision {
+		record Skip(List<JobId> unsuccessfulDependencies) implements StepDecision {
 
 			public Skip {
+				unsuccessfulDependencies = List.copyOf(unsuccessfulDependencies);
+			}
+		}
+
+		/**
+		 * The step was queued without a Runner, and a revised plan made it depend on
+		 * a Job that ended without success, so it can never run. Its Job is to be
+		 * recorded as {@link JobStatus#CANCELLED}: it was queued, so it cannot be
+		 * skipped.
+		 *
+		 * @param unsuccessfulDependencies the dependencies that ended without success or name no
+		 *        recorded Job, in the step's dependency order
+		 */
+		record Withdraw(List<JobId> unsuccessfulDependencies) implements StepDecision {
+
+			public Withdraw {
 				unsuccessfulDependencies = List.copyOf(unsuccessfulDependencies);
 			}
 		}

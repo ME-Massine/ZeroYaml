@@ -1,25 +1,25 @@
 -- Dependency-aware scheduling (#170) decides which Jobs of a run may start from
 -- the recorded state alone, including after a Control Plane restart, so each
--- pipeline Job stores the names of the steps it depends on. It also records a
--- Job that never ran because a dependency ended without success as SKIPPED.
+-- pipeline Job stores the identities of the Jobs it depends on, as a JSON array
+-- of UUID strings. A dependency names the Job that the same plan created for
+-- the step depended on, never a step name: a run can hold Jobs of several plans
+-- for one step name, and a name would make them wait for each other. It also
+-- records a Job that never ran because a dependency ended without success as
+-- SKIPPED.
 ALTER TABLE job ADD COLUMN step_dependencies JSONB;
 
--- Runs recorded before this migration were executed strictly in step order: a
--- step started only after every step recorded before it in its run succeeded.
--- Each existing step therefore depends on every other step name recorded
--- earlier in its run, in (step_position, id) order, which keeps the order those
--- runs were promised. A step recorded first depends on nothing.
+-- Runs recorded before this migration were executed strictly in order: a Job
+-- started only after every Job recorded before it in its run, in
+-- (step_position, id) order, succeeded. That includes an earlier Job with the
+-- same step name, for example from an earlier plan. Each existing Job therefore
+-- depends on exactly those predecessor Jobs, which keeps the order those runs
+-- were promised. A Job recorded first depends on nothing.
 UPDATE job
 SET step_dependencies = COALESCE((
-    SELECT jsonb_agg(earlier.step_name ORDER BY earlier.first_position, earlier.step_name)
-    FROM (
-        SELECT other.step_name, MIN(other.step_position) AS first_position
-        FROM job other
-        WHERE other.pipeline_run_id = job.pipeline_run_id
-          AND other.step_name <> job.step_name
-          AND (other.step_position, other.id) < (job.step_position, job.id)
-        GROUP BY other.step_name
-    ) earlier
+    SELECT jsonb_agg(other.id::text ORDER BY other.step_position, other.id)
+    FROM job other
+    WHERE other.pipeline_run_id = job.pipeline_run_id
+      AND (other.step_position, other.id) < (job.step_position, job.id)
 ), '[]'::jsonb)
 WHERE pipeline_run_id IS NOT NULL;
 

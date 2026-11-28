@@ -2,8 +2,11 @@ package io.zeroyaml.controlplane.orchestration;
 
 import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RUNNER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -14,9 +17,14 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import io.grpc.Status;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import io.zeroyaml.controlplane.domain.job.ExecutionDefinition;
 import io.zeroyaml.controlplane.domain.job.Job;
@@ -38,6 +46,7 @@ import io.zeroyaml.controlplane.runner.JobRejectionReason;
 import io.zeroyaml.controlplane.runner.RunnerClientException;
 
 /** Covers dependency-aware scheduling and how each dispatch outcome moves, keeps, or stops a pipeline. */
+@ExtendWith(OutputCaptureExtension.class)
 class PipelineProgressionTest {
 
 	private static final Instant NOW = Instant.parse("2026-11-01T10:00:00Z");
@@ -285,6 +294,142 @@ class PipelineProgressionTest {
 	}
 
 	@Test
+	void aQueuedJobWaitsForADependencyThatARevisedPlanAddedWhileNoRunnerWasAvailable() {
+		var test = createPipeline(step("test")).getFirst();
+		selector.available = false;
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals(JobStatus.QUEUED, status(test));
+
+		// The revised plan keeps test unchanged, so it is the same Job, but now depends on build.
+		var revised = createPipeline(step("build"), step("test", "build"));
+		var build = revised.get(0);
+		assertEquals(test, revised.get(1));
+		selector.available = true;
+		progression.advance(PIPELINE, SOURCE);
+
+		assertEquals(List.of(build), dispatchedIds());
+		assertEquals(JobStatus.QUEUED, status(test));
+		assertTrue(job(test).runnerAssignment().isEmpty());
+
+		succeed(build);
+		progression.advanceAfter(build);
+
+		assertEquals(List.of(build, test), dispatchedIds());
+	}
+
+	@Test
+	void aQueuedJobWhoseAddedDependencyFailsIsCancelledWithoutDispatchAndItsDependentsAreSkipped() {
+		var test = createPipeline(step("test")).getFirst();
+		selector.available = false;
+		progression.advance(PIPELINE, SOURCE);
+
+		var revised = createPipeline(step("build"), step("test", "build"), step("package", "test"));
+		selector.available = true;
+		progression.advance(PIPELINE, SOURCE);
+		fail(revised.get(0));
+		progression.advanceAfter(revised.get(0));
+
+		assertEquals(List.of(revised.get(0)), dispatchedIds());
+		assertEquals(JobStatus.CANCELLED, status(test));
+		assertEquals(NOW, job(test).completedAt().orElseThrow());
+		assertEquals(JobStatus.SKIPPED, status(revised.get(2)));
+	}
+
+	@Test
+	void revisedPlansThatOrderTheSameStepsDifferentlyDoNotWaitForEachOther() {
+		// The first plan makes build depend on test; the revised plan replaces build and
+		// makes test depend on the replacement. test is unchanged, so both plans share it.
+		var first = createPipeline(step("test"), step("build", "test"));
+		var replacement = new PipelineStep("build", new ExecutionDefinition(List.of("make", "all"), "."));
+		var revised = createPipeline(replacement, step("test", "build"));
+		var test = first.get(0);
+		var earlierBuild = first.get(1);
+		var replacementBuild = revised.get(0);
+		assertEquals(test, revised.get(1));
+
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals(List.of(replacementBuild), dispatchedIds());
+
+		succeed(replacementBuild);
+		progression.advanceAfter(replacementBuild);
+		assertEquals(List.of(replacementBuild, test), dispatchedIds());
+
+		succeed(test);
+		progression.advanceAfter(test);
+		assertEquals(List.of(replacementBuild, test, earlierBuild), dispatchedIds());
+	}
+
+	@Test
+	void aRetryScanAdvancesEachPipelineRunOnce() {
+		var steps = createPipeline(step("lint"), step("build"), step("docs"));
+		selector.available = false;
+		progression.advance(PIPELINE, SOURCE);
+		selector.available = true;
+		runner.answer = job -> JobDispatchResult.rejected(
+				job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "runner is busy");
+
+		progression.retryQueued();
+
+		// One attempt per queued Job, not one advance of the whole run per queued Job.
+		assertEquals(steps, dispatchedIds());
+		steps.forEach(id -> assertTrue(job(id).runnerAssignment().isEmpty()));
+	}
+
+	@Test
+	void anAbandonedDispatchDoesNotRetryUnavailableJobsInTheSameCall() {
+		var steps = createPipeline(step("lint"), step("build"), step("docs"));
+		runner.answer = job -> {
+			if (job.id().equals(steps.get(1))) {
+				throw new RunnerClientException(Status.Code.INVALID_ARGUMENT, "invalid job", null);
+			}
+			return JobDispatchResult.rejected(
+					job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "runner is busy");
+		};
+
+		progression.advance(PIPELINE, SOURCE);
+
+		assertEquals(steps, dispatchedIds());
+		assertEquals(JobStatus.QUEUED, status(steps.get(0)));
+		assertEquals(JobStatus.CANCELLED, status(steps.get(1)));
+		assertEquals(JobStatus.QUEUED, status(steps.get(2)));
+	}
+
+	@Test
+	void theFinishedLogCountsSkippedSteps(CapturedOutput output) {
+		var steps = createPipeline();
+		progression.advance(PIPELINE, SOURCE);
+		fail(steps.get(0));
+
+		progression.advanceAfter(steps.get(0));
+
+		assertTrue(output.getOut().contains("finished: 2 steps, 0 succeeded, 1 failed, 0 cancelled, 1 skipped"));
+	}
+
+	@Test
+	void theFinishedLogCountsWhatWasRecordedWhenAStepIsCancelledBeforeItsSkip(CapturedOutput output) {
+		var steps = createPipeline();
+		progression.advance(PIPELINE, SOURCE);
+		fail(steps.get(0));
+
+		progressionAfterConcurrentChange(steps.get(1), job -> job.cancel(NOW)).advanceAfter(steps.get(0));
+
+		assertEquals(JobStatus.CANCELLED, status(steps.get(1)));
+		assertTrue(output.getOut().contains("finished: 2 steps, 0 succeeded, 1 failed, 1 cancelled, 0 skipped"));
+	}
+
+	@Test
+	void aRunIsNotLoggedAsFinishedWhenAStepIsQueuedBeforeItsSkip(CapturedOutput output) {
+		var steps = createPipeline();
+		progression.advance(PIPELINE, SOURCE);
+		fail(steps.get(0));
+
+		progressionAfterConcurrentChange(steps.get(1), job -> job.queue(NOW)).advanceAfter(steps.get(0));
+
+		assertEquals(JobStatus.QUEUED, status(steps.get(1)));
+		assertFalse(output.getOut().contains("finished:"));
+	}
+
+	@Test
 	void ignoresACompletedJobThatBelongsToNoPipeline() {
 		var job = Job.create(SOURCE, new ExecutionDefinition(List.of("true"), "."), NOW);
 		jobs.add(job);
@@ -293,6 +438,20 @@ class PipelineProgressionTest {
 		progression.advanceAfter(JobId.newId());
 
 		assertTrue(runner.dispatched.isEmpty());
+	}
+
+	/** A progression for which one Job changes after the step statuses are first read, before decisions are recorded. */
+	private PipelineProgression progressionAfterConcurrentChange(JobId changed, Consumer<Job> change) {
+		var store = spy(jobs);
+		var applied = new AtomicBoolean();
+		doAnswer(call -> {
+			var statuses = call.callRealMethod();
+			if (applied.compareAndSet(false, true)) {
+				jobs.update(changed, job -> { change.accept(job); return job.status(); });
+			}
+			return statuses;
+		}).when(store).findPipelineStepStatuses(PIPELINE, SOURCE);
+		return new PipelineProgression(store, selector, runner, clock);
 	}
 
 	/** The inferred Maven shape: {@code test} depends on {@code build}. */

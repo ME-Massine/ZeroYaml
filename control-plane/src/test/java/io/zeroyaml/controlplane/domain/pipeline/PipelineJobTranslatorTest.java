@@ -162,21 +162,37 @@ class PipelineJobTranslatorTest {
 				new Pipeline(PIPELINE_ID, SOURCE, List.of(build, independent)), CREATED_AT);
 
 		assertEquals(List.of(), jobs.get(0).dependsOn());
-		assertEquals(List.of("build"), jobs.get(1).dependsOn());
+		// A dependency names the Job this plan created for the step, not the step name.
+		assertEquals(List.of(jobs.get(0).job().id()), jobs.get(1).dependsOn());
 		// Dependencies are scheduling data, not part of what the Job executes.
 		assertEquals(jobIds(withoutDependencies), jobIds(jobs));
+	}
+
+	@Test
+	void aRevisedPlanResolvesDependenciesToItsOwnJobs() {
+		var build = step("build", "make");
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("make", "test"), "."), List.of("build"));
+		var replacementBuild = step("build", "make", "all");
+
+		var first = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)), CREATED_AT);
+		var revised = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(replacementBuild, test)), CREATED_AT);
+
+		assertEquals(first.get(1).job().id(), revised.get(1).job().id());
+		assertEquals(List.of(revised.get(0).job().id()), revised.get(1).dependsOn());
+		assertNotEquals(first.get(1).dependsOn(), revised.get(1).dependsOn());
 	}
 
 	@Test
 	void pipelineJobCopiesItsDependencies() {
 		var job = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(step("build", "make"))), CREATED_AT)
 				.get(0).job();
-		var dependencies = new ArrayList<>(List.of("lint"));
+		var lint = new JobId(UUID.fromString("7d3c5a1e-0000-4000-8000-0000000000a1"));
+		var dependencies = new ArrayList<>(List.of(lint));
 
 		var pipelineJob = new PipelineJob(PIPELINE_ID, 2, "build", job, dependencies);
-		dependencies.add("docs");
+		dependencies.add(new JobId(UUID.fromString("7d3c5a1e-0000-4000-8000-0000000000a2")));
 
-		assertEquals(List.of("lint"), pipelineJob.dependsOn());
+		assertEquals(List.of(lint), pipelineJob.dependsOn());
 		assertEquals(List.of(), new PipelineJob(PIPELINE_ID, 1, "build", job).dependsOn());
 		assertThrows(NullPointerException.class, () -> new PipelineJob(PIPELINE_ID, 1, "build", job, null));
 	}

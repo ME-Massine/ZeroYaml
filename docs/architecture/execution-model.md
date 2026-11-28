@@ -43,22 +43,30 @@ execution order and the dependency graph can never contain a cycle. An empty
 
 Each step's dependencies are recorded with its Job (`job.step_dependencies`),
 so a run is scheduled from the database alone, including after a Control Plane
-restart. How they are used is described in
+restart. `PipelineJobTranslator` records each dependency as the identity of the
+Job that the same plan created for the named step, not as the step name. A run
+can hold Jobs of several plans for one step name, for example after the plan
+changed for the same revision, and naming the Job keeps each plan's ordering to
+its own Jobs. How they are used is described in
 [Dependency-aware scheduling](#dependency-aware-scheduling).
 
 ## Dependency-aware scheduling
 
 `PipelineSchedule` (in `io.zeroyaml.controlplane.domain.pipeline`) decides what
 each recorded step of a run needs next. It is a pure function of the recorded
-step names, dependencies, and Job states, so the same state always gives the
-same decisions, and nothing about the graph is kept in memory between calls.
+Job identities, dependencies, Job states, and Runner assignments, so the same
+state always gives the same decisions, and nothing about the graph is kept in
+memory between calls.
 
 | Recorded Job state | Dependencies | Decision |
 | --- | --- | --- |
 | `CREATED` | all `SUCCEEDED`, or none | `Ready`: dispatch now |
-| `CREATED` | at least one `FAILED`, `CANCELLED`, `SKIPPED`, or itself to be skipped | `Skip`: record `SKIPPED`, naming those dependencies |
+| `CREATED` | at least one `FAILED`, `CANCELLED`, `SKIPPED`, or itself unable to run | `Skip`: record `SKIPPED`, naming those dependencies |
 | `CREATED` | otherwise | `Blocked`: wait, naming the dependencies still pending |
-| `QUEUED` | not consulted | `Ready`: the dispatch is still open |
+| `QUEUED` without a Runner assignment | all `SUCCEEDED`, or none | `Ready`: dispatch now |
+| `QUEUED` without a Runner assignment | at least one `FAILED`, `CANCELLED`, `SKIPPED`, or itself unable to run | `Withdraw`: record `CANCELLED`, naming those dependencies |
+| `QUEUED` without a Runner assignment | otherwise | `Blocked`: wait, naming the dependencies still pending |
+| `QUEUED` with a Runner assignment | not consulted | `Ready`: the dispatch is still open |
 | `RUNNING` | not consulted | `Running` |
 | terminal | not consulted | `Settled` |
 
@@ -70,19 +78,26 @@ Rules that follow from the table:
 - A failure affects only the steps that depend on it, directly or transitively.
   Independent steps keep running, and a step whose dependencies all succeeded
   still runs after an unrelated step failed.
-- A dependency that names no recorded step can never succeed, so the step is
-  skipped. Validated plans cannot produce one; rejecting such plans before
-  dispatch is #173.
-- When a run records more than one Job for a step name, for example after its
-  plan changed for the same revision, a dependency on that name is satisfied
-  only when every one of them succeeded.
+- A dependency that names no recorded Job of the run can never succeed, so the
+  step is skipped. Validated plans cannot produce one; rejecting such plans
+  before dispatch is #173.
+- A dependency names one Job. When a run records more than one Job for a step
+  name, a dependency is satisfied or failed only by the Job its own plan
+  created, so Jobs of different plans never wait for each other.
+- A Job that waits in `QUEUED` for a Runner has not been sent anywhere yet, so
+  its dependencies are checked again before it is dispatched. A revised plan
+  that adds a dependency to it makes it wait again; when that dependency ended
+  without success, it is cancelled, because a queued Job cannot be skipped, and
+  its dependents are skipped. Once a Runner is assigned, the Job may already be
+  running, and only the Runner's reports decide it.
 
 `PipelineProgression` applies the schedule after a push, after each terminal
 status report, and on the queued-Job retry scan. Within one call it records
-every skip first and then dispatches every ready step, both in step order, so
-the order of dispatch is deterministic and independent steps are dispatched
-together. A dispatch that is abandoned (cancelled) can make more steps
-skippable, so the schedule is computed again until a pass abandons nothing.
+every skip and withdrawal first and then dispatches every ready step, both in
+step order, so the order of dispatch is deterministic and independent steps are
+dispatched together. A dispatch that is abandoned (cancelled) can make more
+steps skippable, so the schedule is computed again until a pass abandons
+nothing; each Job is attempted at most once in the call.
 Skipping publishes no lifecycle event, as with cancellation. See
 [Pipeline orchestration](./pipeline-orchestration.md#step-progression).
 

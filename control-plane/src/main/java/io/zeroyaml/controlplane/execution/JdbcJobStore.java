@@ -95,7 +95,7 @@ class JdbcJobStore implements JobStore {
 		}), "transaction produced no result");
 	}
 
-	private Job record(Job job, Long runId, String stepName, Integer position, List<String> dependencies) {
+	private Job record(Job job, Long runId, String stepName, Integer position, List<JobId> dependencies) {
 		if (job.status() != JobStatus.CREATED) {
 			throw new IllegalArgumentException("Only a newly created Job can be recorded");
 		}
@@ -112,7 +112,7 @@ class JdbcJobStore implements JobStore {
 				.param("runId", runId, Types.BIGINT)
 				.param("stepName", stepName, Types.VARCHAR)
 				.param("position", position, Types.INTEGER)
-				.param("dependencies", dependencies == null ? null : json.writeValueAsString(dependencies), Types.VARCHAR)
+				.param("dependencies", dependencies == null ? null : dependenciesColumn(dependencies), Types.VARCHAR)
 				.param("location", job.repository().location().toString())
 				.param("revision", job.repository().revision())
 				.param("command", json.writeValueAsString(job.execution().command()))
@@ -137,7 +137,7 @@ class JdbcJobStore implements JobStore {
 						    OR (pipeline_run_id = :runId AND step_name = :stepName))
 						""")
 					.param("runId", runId).param("stepName", stepName).param("position", position)
-					.param("dependencies", json.writeValueAsString(dependencies))
+					.param("dependencies", dependenciesColumn(dependencies))
 					.param("id", job.id().value()).update();
 			var link = jdbc.sql("SELECT pipeline_run_id, step_name, step_position FROM job WHERE id = :id")
 					.param("id", job.id().value())
@@ -210,7 +210,8 @@ class JdbcJobStore implements JobStore {
 		Objects.requireNonNull(pipelineId, "pipelineId must not be null");
 		Objects.requireNonNull(source, "source must not be null");
 		return jdbc.sql("""
-				SELECT r.pipeline_id, j.step_position, j.step_name, j.id, j.status, j.step_dependencies
+				SELECT r.pipeline_id, j.step_position, j.step_name, j.id, j.status, j.step_dependencies,
+				       j.runner_id IS NOT NULL AS runner_assigned
 				FROM job j JOIN pipeline_run r ON r.id = j.pipeline_run_id
 				WHERE r.pipeline_id = :pipelineId AND r.repository_location = :location AND r.revision = :revision
 				ORDER BY j.step_position, j.id
@@ -218,8 +219,8 @@ class JdbcJobStore implements JobStore {
 				.param("pipelineId", pipelineId.value()).param("location", source.location().toString())
 				.param("revision", source.revision())
 				.query((row, number) -> new PipelineStepStatus(toReference(row, number),
-						JobStatus.valueOf(row.getString("status")),
-						Arrays.asList(json.readValue(row.getString("step_dependencies"), String[].class)))).list();
+						JobStatus.valueOf(row.getString("status")), fromDependenciesColumn(row.getString("step_dependencies")),
+						row.getBoolean("runner_assigned"))).list();
 	}
 
 	@Override
@@ -289,6 +290,16 @@ class JdbcJobStore implements JobStore {
 			job.skip(fromColumn(row, "completed_at"));
 		}
 		return job;
+	}
+
+	/** Dependencies are stored as a JSON array of Job identities, in the step's dependency order. */
+	private String dependenciesColumn(List<JobId> dependencies) {
+		return json.writeValueAsString(dependencies.stream().map(dependency -> dependency.value().toString()).toList());
+	}
+
+	private List<JobId> fromDependenciesColumn(String column) {
+		return Arrays.stream(json.readValue(column, String[].class))
+				.map(dependency -> new JobId(UUID.fromString(dependency))).toList();
 	}
 
 	private static PipelineJobReference toReference(ResultSet row, int rowNumber) throws SQLException {
