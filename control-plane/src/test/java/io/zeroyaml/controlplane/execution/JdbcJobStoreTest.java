@@ -1,6 +1,7 @@
 package io.zeroyaml.controlplane.execution;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -42,6 +43,8 @@ import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.job.RunnerAssignment;
 import io.zeroyaml.controlplane.domain.pipeline.Pipeline;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineJob;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineJobTranslator;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
 import io.zeroyaml.controlplane.events.JobLifecycleEventPublisher;
 import tools.jackson.databind.json.JsonMapper;
@@ -231,20 +234,19 @@ class JdbcJobStoreTest {
 	}
 
 	@Test
-	void stepDependenciesSurviveANewStoreInstanceAndFollowTheLatestPlan() {
+	void stepDependenciesSurviveANewStoreInstanceAndCannotBeRewritten() {
 		var build = new PipelineStep("build", new ExecutionDefinition(List.of("mvn", "package"), "."));
-		var lint = new PipelineStep("lint", new ExecutionDefinition(List.of("mvn", "checkstyle:check"), "."));
 		var test = new PipelineStep("test", new ExecutionDefinition(List.of("mvn", "test"), "."), List.of("build"));
 		var service = new PipelineJobCreationService(store, event -> { }, Clock.fixed(NOW, ZoneOffset.UTC));
-		service.createJobs(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)));
+		var first = service.createJobs(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)));
 
 		assertEquals(List.of(List.of(), List.of("build")), dependencies(freshStore()));
 
-		var replanned = new PipelineStep("test", test.execution(), List.of("build", "lint"));
-		service.createJobs(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, lint, replanned)));
-
-		assertEquals(List.of(List.of(), List.of(), List.of("build", "lint")), dependencies(freshStore()));
-		assertEquals(3, jdbc.sql("SELECT count(*) FROM job").query(Integer.class).single());
+		var recordedTest = first.jobs().get(1);
+		var sameIdentity = Job.create(recordedTest.jobId(), SOURCE, test.execution(), NOW);
+		assertThrows(IllegalStateException.class, () -> store.recordIfAbsent(
+				new PipelineJob(PIPELINE_ID, 2, "test", sameIdentity, List.of())));
+		assertEquals(List.of(List.of(), List.of("build")), dependencies(freshStore()));
 	}
 
 	@Test
@@ -260,8 +262,31 @@ class JdbcJobStoreTest {
 		var statuses = freshStore().findPipelineStepStatuses(PIPELINE_ID, SOURCE);
 		var testStatus = statuses.stream().filter(status -> status.reference().jobId().equals(first.get(1).jobId()))
 				.findFirst().orElseThrow();
-		assertEquals(3, statuses.size());
-		assertEquals(List.of(revised.get(0).jobId()), testStatus.dependsOn());
+		assertEquals(4, statuses.size());
+		assertNotEquals(first.get(1).jobId(), revised.get(1).jobId());
+		assertEquals(List.of(first.get(0).jobId()), testStatus.dependsOn());
+		var revisedTestStatus = statuses.stream().filter(status -> status.reference().jobId().equals(revised.get(1).jobId()))
+				.findFirst().orElseThrow();
+		assertEquals(List.of(revised.get(0).jobId()), revisedTestStatus.dependsOn());
+	}
+
+	@Test
+	void redeliveryReusesMigratedJobIdsWhenTheirPrerequisitesMatch() {
+		var build = new PipelineStep("build", new ExecutionDefinition(List.of("mvn", "package"), "."));
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("mvn", "test"), "."));
+		var legacyJobs = new PipelineJobTranslator().translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)), NOW);
+		store.recordIfAbsent(legacyJobs.getFirst());
+		var buildId = legacyJobs.getFirst().job().id();
+		var testJob = legacyJobs.getLast().job();
+		// V4 backfills the legacy test Job with its strict-order predecessor.
+		store.recordIfAbsent(new PipelineJob(PIPELINE_ID, 2, "test", testJob, List.of(buildId)));
+
+		var service = new PipelineJobCreationService(freshStore(), event -> { }, Clock.fixed(NOW, ZoneOffset.UTC));
+		var replay = service.createJobs(new Pipeline(PIPELINE_ID, SOURCE,
+				List.of(build, new PipelineStep("test", test.execution(), List.of("build")))));
+
+		assertEquals(0, replay.createdCount());
+		assertEquals(List.of(buildId, testJob.id()), replay.jobs().stream().map(PipelineJobReference::jobId).toList());
 	}
 
 	@Test
@@ -285,7 +310,7 @@ class JdbcJobStoreTest {
 		var test = new PipelineStep("test", new ExecutionDefinition(List.of("mvn", "test"), "."), List.of("build"));
 		var pipeline = new Pipeline(PIPELINE_ID, SOURCE, List.of(
 				new PipelineStep("build", new ExecutionDefinition(List.of("mvn", "package"), ".")), test));
-		var translated = new io.zeroyaml.controlplane.domain.pipeline.PipelineJobTranslator().translate(pipeline, NOW);
+		var translated = new PipelineJobTranslator().translate(pipeline, NOW);
 		store.recordIfAbsent(translated.get(1).job());
 		assertTrue(jdbc.sql("SELECT step_dependencies IS NULL FROM job").query(Boolean.class).single());
 

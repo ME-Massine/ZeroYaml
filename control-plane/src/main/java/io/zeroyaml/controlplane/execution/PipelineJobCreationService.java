@@ -3,6 +3,7 @@ package io.zeroyaml.controlplane.execution;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,8 +25,8 @@ import io.zeroyaml.controlplane.events.JobLifecycleEventPublisher;
  * {@link io.zeroyaml.controlplane.domain.job.JobStatus#CREATED}.</p>
  *
  * <p>Idempotency: a Job identity is derived from the pipeline identity, the
- * step name, the source, and the step's execution, so an identity always means
- * one Job definition. A repeated webhook delivery or an inference retry for the
+ * step name, the source, the step's execution, and its prerequisite Jobs. A
+ * repeated webhook delivery or an inference retry for the
  * same plan therefore maps to Jobs that are already recorded; those are
  * returned as recorded and never duplicated or reset, whatever state they have
  * reached. Each Job is recorded through {@link JobStore#recordIfAbsent}, so
@@ -34,7 +35,8 @@ import io.zeroyaml.controlplane.events.JobLifecycleEventPublisher;
  * part-way, records the missing ones.</p>
  *
  * <p>A changed plan for the same revision, for example after an inference rule
- * changed, yields new identities for the changed steps. Its new Jobs are
+ * changed, yields new identities for steps with different execution or
+ * prerequisites. Its new Jobs are
  * recorded next to the earlier plan's Jobs, which stay untouched and are not
  * part of the result. Deciding whether the earlier plan's Jobs must be stopped
  * or superseded belongs to the Phase 3 pipeline lifecycle.</p>
@@ -81,7 +83,9 @@ public class PipelineJobCreationService {
 	public PipelineJobCreation createJobs(Pipeline pipeline) {
 		Objects.requireNonNull(pipeline, "pipeline must not be null");
 
-		var planned = translator.translate(pipeline, clock.instant());
+		var recordedDependencies = jobs.findPipelineStepStatuses(pipeline.id(), pipeline.source()).stream()
+				.collect(Collectors.toMap(step -> step.reference().jobId(), JobStore.PipelineStepStatus::dependsOn));
+		var planned = translator.translate(pipeline, clock.instant(), recordedDependencies);
 		var recorded = new ArrayList<PipelineJobReference>(planned.size());
 		var createdCount = 0;
 		for (var pipelineJob : planned) {

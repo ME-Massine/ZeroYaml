@@ -139,6 +139,26 @@ class DependencySchedulingIntegrationTest {
 		assertEquals(5, runner.dispatched.size(), "package must never be dispatched");
 	}
 
+	@Test
+	void aFailedPrerequisiteInARevisedPlanDoesNotSkipTheEarlierPlansJobs() {
+		var original = createPipeline(step("test"), step("package", "test"));
+		var revised = createPipeline(step("build"), step("test", "build"), step("package", "test"));
+
+		progression.advance(PIPELINE, SOURCE);
+		restartControlPlane();
+		fail(revised.getFirst());
+
+		assertEquals(JobStatus.SKIPPED, status(revised.get(1)));
+		assertEquals(JobStatus.SKIPPED, status(revised.getLast()));
+		assertEquals(JobStatus.QUEUED, status(original.getFirst()));
+		assertEquals(JobStatus.CREATED, status(original.getLast()));
+
+		succeed(original.getFirst());
+		assertEquals(List.of(original.getLast()), dispatchedIds());
+		succeed(original.getLast());
+		assertEquals(JobStatus.SUCCEEDED, status(original.getLast()));
+	}
+
 	private void restartControlPlane() {
 		jobs = ExecutionTestSupport.jdbcJobStore(jdbc, transactions, json);
 		progression = new PipelineProgression(jobs, selector, runner, clock);

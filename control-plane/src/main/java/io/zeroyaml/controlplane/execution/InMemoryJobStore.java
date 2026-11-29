@@ -43,7 +43,10 @@ class InMemoryJobStore implements JobStore {
 		Objects.requireNonNull(pipelineJob, "pipelineJob must not be null");
 		var recorded = recordIfAbsent(pipelineJob.job());
 		// The reference makes the step visible to readers, so its dependencies are stored first.
-		dependencies.put(recorded.id(), pipelineJob.dependsOn());
+		var existingDependencies = dependencies.putIfAbsent(recorded.id(), pipelineJob.dependsOn());
+		if (existingDependencies != null && !existingDependencies.equals(pipelineJob.dependsOn())) {
+			throw new IllegalStateException("Job " + recorded.id().value() + " already has other dependencies");
+		}
 		pipelineJobs.put(recorded.id(), new PipelineJobReference(
 				pipelineJob.pipelineId(), pipelineJob.position(), pipelineJob.stepName(), recorded.id()));
 		return recorded;

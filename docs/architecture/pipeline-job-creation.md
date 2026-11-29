@@ -20,7 +20,7 @@ per step and records no state:
 
 | Job field | Source |
 | --- | --- |
-| `id` | Name-based UUID over the pipeline identity, step name, repository location and revision, working directory, and command arguments (length-prefixed) |
+| `id` | Name-based UUID over the pipeline identity, step name, repository location and revision, working directory, command arguments, and prerequisite Job identities |
 | `repository` | `Pipeline.source()`: repository location and commit revision, unchanged |
 | `execution` | `PipelineStep.execution()`: command arguments and working directory, unchanged |
 | `createdAt` | The caller's timestamp, shared by every Job of the call |
@@ -28,7 +28,7 @@ per step and records no state:
 
 Each Job is returned as a `PipelineJob`, which links it to its pipeline, its
 step name, and its 1-based position. The Job model itself stays unaware of
-pipelines.
+pipelines. The link also carries the resolved prerequisite Job identities.
 
 - **Order** is the order of `Pipeline.steps()`, never sorted or reordered. It
   does not depend on timestamps, which are equal within one call.
@@ -38,16 +38,19 @@ pipelines.
 - **Identity** is deterministic and covers the Job definition, so an identity
   always means one definition. Step names are unique within a pipeline, so the
   identities in one pipeline are distinct. The same step name in another
-  pipeline, or the same step with another command, working directory, or
-  source, gives another identity. Length prefixes keep argument boundaries
+  pipeline, or the same step with another command, working directory, source,
+  or prerequisite Job, gives another identity. Length prefixes keep argument boundaries
   (`make test` against `make`, `test`) from sharing an identity.
 
 ## Recording and idempotency (application)
 
 `io.zeroyaml.controlplane.execution.PipelineJobCreationService.createJobs`
-translates the pipeline and records each Job through `JobStore.recordIfAbsent`,
+reads the run's recorded prerequisites, translates the pipeline, and records
+each Job through `JobStore.recordIfAbsent`,
 which atomically records it or returns the Job already recorded under its
-identity. That is one store operation per step.
+identity. A migrated Job keeps its pre-V4 identity when its backfilled
+prerequisites match the requested list. An unchanged inferred Maven plan
+therefore reuses both Jobs after upgrading.
 
 It returns a `PipelineJobCreation` with a `PipelineJobReference` for every
 step's recorded Job, in order, and how many of them this call created. A
@@ -62,14 +65,12 @@ it only through `JobStore.update`, which serializes changes per Job.
 | Repeated webhook delivery or inference retry with an equal plan | Nothing recorded; the existing Jobs are returned as recorded, whatever state they reached |
 | Concurrent calls with an equal plan | Each Job is recorded exactly once |
 | Equal plan after an earlier call failed part-way | Only the missing Jobs are recorded |
-| Same revision with a changed plan (changed command, added step) | Jobs with new identities are recorded for the changed steps; unchanged steps map to their recorded Jobs |
+| Same revision with a changed plan | A step reuses its Job when its execution and prerequisite Jobs match. Changes to either create a new Job for the step and its dependents. |
 | Same revision with a plan that drops a step | The dropped step's Job stays recorded and untouched; it is not part of the result |
 
 A changed plan for an already-processed revision typically follows a change of
-inference rules. No recorded Job is ever reused for another definition and no
-recorded Job is rewritten, because the identity differs. The earlier plan's
-Jobs, including steps the new plan drops, stay recorded in whatever state they
-reached.
+inference rules. Earlier Jobs keep their lifecycle state and prerequisites,
+including Jobs for steps the revised plan drops.
 
 Each call writes one info log line with the pipeline identity and the created
 and total counts. The repository location and revision are not logged: the

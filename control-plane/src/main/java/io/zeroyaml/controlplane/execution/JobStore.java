@@ -44,7 +44,7 @@ public interface JobStore {
 	 */
 	Job recordIfAbsent(Job job);
 
-	/** Records a Job, its link to the pipeline step that created it, and the step's dependencies. */
+	/** Records a Job and its pipeline step, keeping the prerequisites of an existing link. */
 	Job recordIfAbsent(PipelineJob pipelineJob);
 
 	/** Returns Jobs in step order for one pipeline identity and repository revision. */
@@ -62,8 +62,8 @@ public interface JobStore {
 	 *
 	 * @param reference the step's Job
 	 * @param status current status of the Job
-	 * @param dependsOn Jobs that must succeed before the Job may start, as recorded by the plan
-	 *        that last recorded the Job; copied defensively
+	 * @param dependsOn Jobs that must succeed before the Job may start, as recorded when the
+	 *        Job was first linked to the pipeline; copied defensively
 	 * @param runnerAssigned whether the Job records a Runner assignment
 	 */
 	record PipelineStepStatus(PipelineJobReference reference, JobStatus status, List<JobId> dependsOn,

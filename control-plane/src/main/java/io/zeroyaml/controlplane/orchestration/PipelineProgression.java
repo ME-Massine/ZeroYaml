@@ -270,9 +270,7 @@ class PipelineProgression {
 				}
 				return false;
 			}
-			var outcome = dispatch(step);
-			call.dispatchesHeld = outcome == DispatchOutcome.HOLD_REMAINING;
-			return outcome == DispatchOutcome.ABANDONED;
+			return dispatch(step, call) == DispatchOutcome.ABANDONED;
 		}
 		catch (RuntimeException ex) {
 			log.error("Could not dispatch job {} (pipeline {} step {} '{}')", step.jobId().value(),
@@ -291,7 +289,7 @@ class PipelineProgression {
 		});
 	}
 
-	private DispatchOutcome dispatch(PipelineJobReference step) {
+	private DispatchOutcome dispatch(PipelineJobReference step, AdvanceCall call) {
 		var claim = jobs.update(step.jobId(), job -> claim(job, step)).orElseThrow();
 		if (!(claim instanceof Claim.Assigned assigned)) {
 			return DispatchOutcome.HANDLED;
@@ -311,17 +309,20 @@ class PipelineProgression {
 							+ "assigned, because the runner may have started it",
 					job.id().value(), step.pipelineId().value(), step.position(), assigned.runner().runnerId(),
 					ex.getStatusCode());
-			return DispatchOutcome.HOLD_REMAINING;
+			call.dispatchesHeld = true;
+			return DispatchOutcome.HANDLED;
 		}
 		catch (RuntimeException ex) {
 			log.error("Dispatch of job {} (pipeline {} step {}) to runner {} failed unexpectedly; it stays queued and "
 							+ "assigned, because the runner may have started it",
 					job.id().value(), step.pipelineId().value(), step.position(), assigned.runner().runnerId(), ex);
-			return DispatchOutcome.HOLD_REMAINING;
+			call.dispatchesHeld = true;
+			return DispatchOutcome.HANDLED;
 		}
 
 		if (!result.isAccepted()) {
 			if (result.rejection().orElseThrow() == JobRejectionReason.RUNNER_UNAVAILABLE) {
+				call.dispatchesHeld = true;
 				jobs.update(step.jobId(), current -> {
 					if (current.status() == JobStatus.QUEUED
 							&& current.runnerAssignment().filter(assigned.runner()::equals).isPresent()) {
@@ -332,7 +333,7 @@ class PipelineProgression {
 				log.info("Job {} (pipeline {} step {} '{}') stays queued: runner {} is unavailable ({})",
 						job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
 						assigned.runner().runnerId(), result.message());
-				return DispatchOutcome.HOLD_REMAINING;
+				return DispatchOutcome.HANDLED;
 			}
 			return abandon(step, "runner rejected the dispatch: " + result.rejection().orElseThrow() + " (" + result.message() + ")");
 		}
@@ -385,7 +386,7 @@ class PipelineProgression {
 	}
 
 	/**
-	 * Cancels a queued Job whose revised dependencies can no longer succeed. It is
+	 * Cancels a queued Job whose recorded dependencies can no longer succeed. It is
 	 * cancelled only while still queued without a Runner: an assignment recorded
 	 * meanwhile means it may have been sent, and its Runner's reports decide it.
 	 */
@@ -462,9 +463,7 @@ class PipelineProgression {
 		/** Accepted, left queued because no Runner was selected, or no longer dispatchable. */
 		HANDLED,
 		/** Cancelled, so the steps that depend on it cannot run either. */
-		ABANDONED,
-		/** The Runner is unavailable, or its answer is unknown, so nothing more is sent to it. */
-		HOLD_REMAINING
+		ABANDONED
 	}
 
 	private sealed interface Claim {

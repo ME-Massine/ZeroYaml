@@ -44,7 +44,7 @@ Legal transitions are:
 ended without success; see
 [dependency-aware scheduling](./execution-model.md#dependency-aware-scheduling).
 It is reachable only from `CREATED`, because a Job is first queued only once its
-dependencies succeeded; a queued Job whose revised dependencies can no longer
+dependencies succeeded; a queued, unassigned Job whose recorded dependencies can no longer
 succeed is cancelled. Terminal states cannot transition again. `JobStatus.canTransitionTo` is the
 single source of these transitions, as defined by
 [execution model v1](./execution-model.md), and invalid transitions raise

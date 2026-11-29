@@ -51,17 +51,34 @@ the Job that the same plan created for a step depended on, so Jobs of different
 plans for one step name never satisfy or block each other.
 `findPipelineStepStatuses` returns the dependencies with each step's status and
 whether the Job is assigned to a Runner, so dependency-aware scheduling decides
-from the database alone after a restart. Like the step position, the
-dependencies of a Job follow the latest recorded request for its step. The
+from the database alone after a restart. A Job keeps the prerequisites set
+when it was first linked. A revised plan with different prerequisites gets a
+different Job identity, and the same change propagates to its dependents. The
 migration backfills existing pipeline Jobs so each one depends on exactly the
 Jobs recorded before it in its run, in `(step_position, id)` order, including
 an earlier Job with the same step name; that is the strict order those runs
 were executed in. It also
 allows the `SKIPPED` status: a skipped Job has a completion time but no queue
-time, start time, Runner assignment, or failure. Rolling back requires changing
-`SKIPPED` rows to `CANCELLED` and dropping `step_dependencies` before restoring
-the V3 constraints.
+time, start time, Runner assignment, or failure.
 
 Stop every Control Plane instance that predates V4 before applying it. The
 previous version inserts pipeline Jobs without `step_dependencies`, which the
 new constraint refuses, so it cannot record a push once V4 is applied.
+
+### Roll back V4
+
+1. Before upgrading, stop the Control Plane and take a consistent PostgreSQL
+   backup of the complete V3 database, including `flyway_schema_history`.
+2. To roll back, stop all V4 Control Plane instances and retain a separate
+   backup of the current database for recovery of writes made since the V3
+   backup. Restore the V3 backup into an empty database, including the schema,
+   data, and Flyway history from the same snapshot.
+3. Verify the restored history ends at successful version `3` and contains
+   no V4 entry. Verify that `job.step_dependencies` is absent and that the
+   V3 Job constraints were restored. Point the V3 Control Plane at the
+   restored database and start it.
+4. For a subsequent upgrade, stop V3 and start the V4 release against the
+   restored database. Flyway applies V4 because it is absent from history.
+
+The restored database contains writes through the pre-upgrade backup. Recovery
+of later writes from the retained backup requires a separate reconciliation.

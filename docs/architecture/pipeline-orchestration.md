@@ -105,8 +105,8 @@ and acts on each decision:
 
 Skips and withdrawals are recorded first and dispatches follow, both in step
 order. A queued Job without an assignment is decided from its recorded
-dependencies like a created one, so a dependency that a revised plan added
-while it waited for a Runner is respected. Every ready step is dispatched in the
+dependencies like a created one, including prerequisites backfilled for a V3
+Job that was already queued. Every ready step is dispatched in the
 same call until the Runner is unavailable, so steps that do not depend on each other run in parallel when Runner
 capacity allows. When a dispatch is abandoned, its Job is cancelled and the
 schedule is computed again, so the steps that depend on it are skipped in the
@@ -156,7 +156,7 @@ arrives is accepted. The outcome is then handled as follows:
 | --- | --- |
 | Accepted by the assigned Runner process | Job stays `QUEUED` until the running report. |
 | Accepted by any other Runner process | Job is cancelled; the steps that depend on it are skipped. |
-| Rejected as Runner unavailable | Job stays queued without an assignment and the refusal is logged; the remaining ready steps are queued without being sent, and the retry scan dispatches them. |
+| Rejected as Runner unavailable | Further dispatches stop for that call or scan. The Control Plane clears the refused assignment so the Job can retry. If that write fails, the Job stays assigned and the failure is logged. The remaining ready steps are queued for a later scan. |
 | Other Runner rejection | Job is cancelled and the rejection reason is logged; the steps that depend on it are skipped. |
 | `INVALID_ARGUMENT` or `FAILED_PRECONDITION` | Job is cancelled, because the Runner can never run it; the steps that depend on it are skipped. |
 | Any other failure, such as `DEADLINE_EXCEEDED`, `UNAVAILABLE`, or a malformed answer | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. The remaining ready steps are queued without being sent, as above. |
@@ -240,10 +240,6 @@ against a real Runner and Docker is the automated test of #31.
   another completion of the run. The same holds for a step whose Job store
   update failed before it was queued. Reconciling runs at startup is Phase 5
   work (#209).
-- A Job identity leaves out the step's dependencies. A step that was skipped or
-  cancelled under one plan is therefore not run again by a revised plan of the
-  same revision that leaves the step itself unchanged, including when the plan
-  replaces a failed step it depends on.
 - Dispatch reaches one configured Runner endpoint. With several registered
   Runners, a selection that does not match the endpoint's process cancels the
   Job instead of routing it.

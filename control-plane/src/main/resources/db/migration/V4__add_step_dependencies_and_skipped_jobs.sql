@@ -54,8 +54,7 @@ ALTER TABLE job ADD CONSTRAINT job_assignment_check CHECK (
     AND (status NOT IN ('CREATED', 'SKIPPED') OR runner_id IS NULL)
 );
 
--- Rollback: application code that predates this migration cannot read SKIPPED.
--- Before restoring the V3 constraints, change SKIPPED rows to CANCELLED (their
--- columns already satisfy the CANCELLED rule) and drop step_dependencies.
+-- Rollback: restore the pre-V4 database backup, including flyway_schema_history,
+-- before starting the V3 application. See docs/architecture/job-persistence.md.
 -- job_failure_check is unchanged: a SKIPPED Job, like every state other than
 -- SUCCEEDED and FAILED, has no failure or exit code.

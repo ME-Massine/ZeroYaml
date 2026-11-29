@@ -760,7 +760,9 @@ redeliver it. Step order, dispatch outcomes, and limits are documented in
 The Control Plane stores connected repository metadata in PostgreSQL. Flyway
 applies the migrations in `control-plane/src/main/resources/db/migration` at
 startup, so the schema is always created or upgraded before the service
-accepts traffic.
+accepts traffic. Back up the V3 database before upgrading to V4 so a rollback
+can restore the schema, data, and Flyway history together. See
+[V4 rollback](./docs/architecture/job-persistence.md#roll-back-v4).
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |

@@ -234,17 +234,15 @@ class PipelineProgressionTest {
 
 	@Test
 	void aFailedWithdrawalDoesNotKeepIndependentStepsFromStarting() {
-		var test = createPipeline(step("test")).getFirst();
-		selector.available = false;
-		progression.advance(PIPELINE, SOURCE);
-		var revised = createPipeline(step("build"), step("test", "build"), step("docs"));
-		selector.available = true;
-		jobs.update(revised.get(0), job -> { job.cancel(NOW); return job.status(); });
+		var steps = createPipeline(step("build"), step("test", "build"), step("docs"));
+		var test = steps.get(1);
+		queueUnassigned(test);
+		jobs.update(steps.get(0), job -> { job.cancel(NOW); return job.status(); });
 
 		progressionWithFailingUpdate(test).advance(PIPELINE, SOURCE);
 
 		assertEquals(JobStatus.QUEUED, status(test));
-		assertEquals(List.of(revised.get(2)), dispatchedIds());
+		assertEquals(List.of(steps.get(2)), dispatchedIds());
 	}
 
 	@Test
@@ -281,6 +279,31 @@ class PipelineProgressionTest {
 		progression.retryQueued();
 
 		assertEquals(List.of(build, build, build, build), dispatchedIds());
+	}
+
+	@Test
+	void aRefusalHoldsTheRetryScanEvenWhenClearingTheAssignmentFails() {
+		var steps = createPipeline(step("lint"), step("build"));
+		steps.forEach(this::queueUnassigned);
+		var store = spy(jobs);
+		var refused = new AtomicBoolean();
+		doAnswer(update -> {
+			if (refused.get()) {
+				throw new IllegalStateException("assignment cleanup failed");
+			}
+			return update.callRealMethod();
+		}).when(store).update(eq(steps.getFirst()), any());
+		runner.answer = job -> {
+			refused.set(true);
+			return JobDispatchResult.rejected(job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "runner is busy");
+		};
+
+		new PipelineProgression(store, selector, runner, clock).retryQueued();
+
+		assertEquals(List.of(steps.getFirst()), dispatchedIds());
+		assertEquals(RUNNER, job(steps.getFirst()).runnerAssignment().orElseThrow());
+		assertEquals(JobStatus.QUEUED, status(steps.getLast()));
+		assertTrue(job(steps.getLast()).runnerAssignment().isEmpty());
 	}
 
 	@Test
@@ -463,18 +486,13 @@ class PipelineProgressionTest {
 	}
 
 	@Test
-	void aQueuedJobWaitsForADependencyThatARevisedPlanAddedWhileNoRunnerWasAvailable() {
-		var test = createPipeline(step("test")).getFirst();
-		selector.available = false;
-		progression.advance(PIPELINE, SOURCE);
-		assertEquals(JobStatus.QUEUED, status(test));
-
-		// The revised plan keeps test unchanged, so it is the same Job, but now depends on build.
-		var revised = createPipeline(step("build"), step("test", "build"));
-		var build = revised.get(0);
-		assertEquals(test, revised.get(1));
-		selector.available = true;
-		progression.advance(PIPELINE, SOURCE);
+	void aQueuedUnassignedJobStillWaitsForItsRecordedPrerequisite() {
+		var steps = createPipeline();
+		var build = steps.getFirst();
+		var test = steps.getLast();
+		// V3 already allowed queued, unassigned Jobs before V4 backfilled their prerequisites.
+		queueUnassigned(test);
+		progression.retryQueued();
 
 		assertEquals(List.of(build), dispatchedIds());
 		assertEquals(JobStatus.QUEUED, status(test));
@@ -487,45 +505,42 @@ class PipelineProgressionTest {
 	}
 
 	@Test
-	void aQueuedJobWhoseAddedDependencyFailsIsCancelledWithoutDispatchAndItsDependentsAreSkipped() {
-		var test = createPipeline(step("test")).getFirst();
-		selector.available = false;
+	void aQueuedJobWhoseDependencyFailsIsCancelledWithoutDispatchAndItsDependentsAreSkipped() {
+		var steps = createPipeline(step("build"), step("test", "build"), step("package", "test"));
+		var test = steps.get(1);
+		queueUnassigned(test);
 		progression.advance(PIPELINE, SOURCE);
+		fail(steps.getFirst());
+		progression.advanceAfter(steps.getFirst());
 
-		var revised = createPipeline(step("build"), step("test", "build"), step("package", "test"));
-		selector.available = true;
-		progression.advance(PIPELINE, SOURCE);
-		fail(revised.get(0));
-		progression.advanceAfter(revised.get(0));
-
-		assertEquals(List.of(revised.get(0)), dispatchedIds());
+		assertEquals(List.of(steps.getFirst()), dispatchedIds());
 		assertEquals(JobStatus.CANCELLED, status(test));
 		assertEquals(NOW, job(test).completedAt().orElseThrow());
-		assertEquals(JobStatus.SKIPPED, status(revised.get(2)));
+		assertEquals(JobStatus.SKIPPED, status(steps.getLast()));
 	}
 
 	@Test
 	void revisedPlansThatOrderTheSameStepsDifferentlyDoNotWaitForEachOther() {
-		// The first plan makes build depend on test; the revised plan replaces build and
-		// makes test depend on the replacement. test is unchanged, so both plans share it.
+		// Reversing the graph creates distinct Jobs even when both commands are unchanged.
 		var first = createPipeline(step("test"), step("build", "test"));
-		var replacement = new PipelineStep("build", new ExecutionDefinition(List.of("make", "all"), "."));
-		var revised = createPipeline(replacement, step("test", "build"));
+		var revised = createPipeline(step("build"), step("test", "build"));
 		var test = first.get(0);
 		var earlierBuild = first.get(1);
 		var replacementBuild = revised.get(0);
-		assertEquals(test, revised.get(1));
+		var replacementTest = revised.get(1);
 
 		progression.advance(PIPELINE, SOURCE);
-		assertEquals(List.of(replacementBuild), dispatchedIds());
+		assertEquals(2, dispatchedIds().size());
+		assertTrue(dispatchedIds().containsAll(List.of(test, replacementBuild)));
 
 		succeed(replacementBuild);
 		progression.advanceAfter(replacementBuild);
-		assertEquals(List.of(replacementBuild, test), dispatchedIds());
+		assertEquals(replacementTest, dispatchedIds().getLast());
 
 		succeed(test);
 		progression.advanceAfter(test);
-		assertEquals(List.of(replacementBuild, test, earlierBuild), dispatchedIds());
+		assertEquals(4, dispatchedIds().size());
+		assertEquals(earlierBuild, dispatchedIds().getLast());
 	}
 
 	@Test
@@ -628,6 +643,10 @@ class PipelineProgressionTest {
 		var store = spy(jobs);
 		doThrow(new IllegalStateException("test failure")).when(store).update(eq(failing), any());
 		return new PipelineProgression(store, selector, runner, clock);
+	}
+
+	private void queueUnassigned(JobId id) {
+		jobs.update(id, job -> { job.queue(NOW); return job.status(); }).orElseThrow();
 	}
 
 	/** The inferred Maven shape: {@code test} depends on {@code build}. */

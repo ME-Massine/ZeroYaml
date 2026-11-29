@@ -128,24 +128,20 @@ class JdbcJobStore implements JobStore {
 			throw new IllegalStateException("Job " + job.id().value() + " already has another definition");
 		}
 		if (runId != null) {
-			// shortcut: positions and dependencies follow the last request per step; version plans when
-			// concurrent re-planning is supported.
-			jdbc.sql("""
+			// An existing link can move within the step order, but keeps its recorded prerequisites.
+			var linked = jdbc.sql("""
 						UPDATE job SET pipeline_run_id = :runId, step_name = :stepName, step_position = :position,
-						               step_dependencies = CAST(:dependencies AS jsonb)
+						               step_dependencies = COALESCE(step_dependencies, CAST(:dependencies AS jsonb))
 						WHERE id = :id AND (pipeline_run_id IS NULL
-						    OR (pipeline_run_id = :runId AND step_name = :stepName))
+						    OR (pipeline_run_id = :runId AND step_name = :stepName
+						        AND step_dependencies = CAST(:dependencies AS jsonb)))
 						""")
 					.param("runId", runId).param("stepName", stepName).param("position", position)
 					.param("dependencies", dependenciesColumn(dependencies))
 					.param("id", job.id().value()).update();
-			var link = jdbc.sql("SELECT pipeline_run_id, step_name, step_position FROM job WHERE id = :id")
-					.param("id", job.id().value())
-					.query((row, number) -> new JobLink(row.getObject("pipeline_run_id", Long.class),
-							row.getString("step_name"), row.getObject("step_position", Integer.class)))
-					.single();
-			if (!new JobLink(runId, stepName, position).equals(link)) {
-				throw new IllegalStateException("Job " + job.id().value() + " already belongs to another pipeline step");
+			if (linked != 1) {
+				throw new IllegalStateException("Job " + job.id().value()
+						+ " already belongs to another pipeline step or has other dependencies");
 			}
 		}
 		return existing;
@@ -322,5 +318,4 @@ class JdbcJobStore implements JobStore {
 		}
 	}
 
-	private record JobLink(Long runId, String stepName, Integer position) { }
 }

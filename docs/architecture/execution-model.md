@@ -46,8 +46,9 @@ so a run is scheduled from the database alone, including after a Control Plane
 restart. `PipelineJobTranslator` records each dependency as the identity of the
 Job that the same plan created for the named step, not as the step name. A run
 can hold Jobs of several plans for one step name, for example after the plan
-changed for the same revision, and naming the Job keeps each plan's ordering to
-its own Jobs. How they are used is described in
+changed for the same revision. Changing a step's prerequisite Job identities
+creates a new Job for that step and for every dependent step. The earlier Jobs
+keep their recorded dependencies. How they are used is described in
 [Dependency-aware scheduling](#dependency-aware-scheduling).
 
 ## Dependency-aware scheduling
@@ -85,9 +86,9 @@ Rules that follow from the table:
   name, a dependency is satisfied or failed only by the Job its own plan
   created, so Jobs of different plans never wait for each other.
 - A Job that waits in `QUEUED` for a Runner has not been sent anywhere yet, so
-  its dependencies are checked again before it is dispatched. A revised plan
-  that adds a dependency to it makes it wait again; when that dependency ended
-  without success, it is cancelled, because a queued Job cannot be skipped, and
+  its recorded dependencies are checked again before it is dispatched. A V3
+  Job can already be queued when the migration backfills its dependencies.
+  When a prerequisite ends without success, the Job is cancelled and
   its dependents are skipped. Once a Runner is assigned, the Job may already be
   running, and only the Runner's reports decide it.
 
@@ -119,9 +120,8 @@ the allowed transitions, and `Job` enforces it.
 Only `RUNNING` reaches `SUCCEEDED` or `FAILED`, because an outcome is observed
 only for an execution that started. Any non-terminal state may be cancelled.
 Only `CREATED` reaches `SKIPPED`, because a Job is first queued only once its
-dependencies succeeded. A queued Job to which a revised plan adds a dependency
-that ends without success is cancelled. A terminal state allows no transition, including to
-itself.
+dependencies succeeded. A queued, unassigned Job whose recorded dependency ends
+without success is cancelled. Terminal states allow no further transitions.
 
 `SKIPPED` and `CANCELLED` are different decisions. `CANCELLED` records that the
 Control Plane stopped a Job, for example after a dispatch that can never

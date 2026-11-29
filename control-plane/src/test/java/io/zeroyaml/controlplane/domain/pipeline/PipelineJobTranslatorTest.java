@@ -152,7 +152,7 @@ class PipelineJobTranslatorTest {
 	}
 
 	@Test
-	void carriesEachStepsDependenciesWithoutChangingJobIdentity() {
+	void changingOnlyThePrerequisitesChangesTheDependentJobIdentity() {
 		var build = step("build", "make");
 		var test = new PipelineStep("test", new ExecutionDefinition(List.of("make", "test"), "."), List.of("build"));
 		var independent = new PipelineStep("test", test.execution());
@@ -164,8 +164,8 @@ class PipelineJobTranslatorTest {
 		assertEquals(List.of(), jobs.get(0).dependsOn());
 		// A dependency names the Job this plan created for the step, not the step name.
 		assertEquals(List.of(jobs.get(0).job().id()), jobs.get(1).dependsOn());
-		// Dependencies are scheduling data, not part of what the Job executes.
-		assertEquals(jobIds(withoutDependencies), jobIds(jobs));
+		assertEquals(withoutDependencies.get(0).job().id(), jobs.get(0).job().id());
+		assertNotEquals(withoutDependencies.get(1).job().id(), jobs.get(1).job().id());
 	}
 
 	@Test
@@ -177,7 +177,7 @@ class PipelineJobTranslatorTest {
 		var first = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)), CREATED_AT);
 		var revised = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(replacementBuild, test)), CREATED_AT);
 
-		assertEquals(first.get(1).job().id(), revised.get(1).job().id());
+		assertNotEquals(first.get(1).job().id(), revised.get(1).job().id());
 		assertEquals(List.of(revised.get(0).job().id()), revised.get(1).dependsOn());
 		assertNotEquals(first.get(1).dependsOn(), revised.get(1).dependsOn());
 	}
