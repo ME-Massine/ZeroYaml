@@ -56,10 +56,10 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * not stop the other steps.</p>
  *
  * <p>A queued Job without a Runner assignment is checked against its recorded
- * dependencies again before every dispatch, because a revised plan can add a
- * dependency while it waits for a Runner. It waits again when that dependency is
- * pending, and it is cancelled, together with the skips of its dependents, when
- * the dependency ended without success.</p>
+ * dependencies again before every dispatch, because a Job queued before migration
+ * V4 received backfilled dependencies that may not have succeeded. It waits again
+ * when such a dependency is pending, and it is cancelled, together with the skips
+ * of its dependents, when the dependency ended without success.</p>
  *
  * <h2>Dispatch</h2>
  *

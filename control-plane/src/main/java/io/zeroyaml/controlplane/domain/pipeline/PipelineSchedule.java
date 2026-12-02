@@ -23,9 +23,10 @@ import io.zeroyaml.controlplane.domain.job.JobStatus;
  *
  * <p>A step is <em>waiting</em> while its Job is created, or queued without a
  * Runner assignment: nothing has been sent to a Runner yet, so its dependencies
- * still decide whether it may start. A revised plan can change the dependencies
- * of a Job that is already queued, which is why a queued Job is checked again
- * until it is assigned.</p>
+ * still decide whether it may start. Recorded dependencies never change, but a
+ * Job queued before migration V4 received its dependencies from the V4 backfill,
+ * which can name Jobs that had not succeeded when it was queued. A queued Job is
+ * therefore checked again until it is assigned.</p>
  *
  * <ul>
  *   <li>A waiting step is {@link StepDecision.Ready} only when every Job it
@@ -246,8 +247,9 @@ public final class PipelineSchedule {
 		}
 
 		/**
-		 * The step was queued without a Runner, and a revised plan made it depend on
-		 * a Job that ended without success, so it can never run. Its Job is to be
+		 * The step was queued without a Runner, and one of its recorded dependencies,
+		 * for example one set by the V4 backfill, ended without success, so it can
+		 * never run. Its Job is to be
 		 * recorded as {@link JobStatus#CANCELLED}: it was queued, so it cannot be
 		 * skipped.
 		 *

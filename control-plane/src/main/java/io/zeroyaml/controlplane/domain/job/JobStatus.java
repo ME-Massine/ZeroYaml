@@ -39,9 +39,9 @@ public enum JobStatus {
 	 * <p>Only {@code RUNNING} reaches {@code SUCCEEDED} or {@code FAILED}, because
 	 * an outcome is observed only for an execution that started. Any non-terminal
 	 * state may be cancelled. Only {@code CREATED} reaches {@code SKIPPED}, because
-	 * a Job is first queued only once its dependencies succeeded. A revised plan can
-	 * add a dependency to a queued Job; when that dependency ends without success,
-	 * the Job is cancelled. A terminal state allows no transition, including to
+	 * a Job is first queued only once its dependencies succeeded. A Job queued
+	 * before migration V4 can carry a backfilled dependency that later ends without
+	 * success; such a Job is cancelled. A terminal state allows no transition, including to
 	 * itself.</p>
 	 *
 	 * @param target requested next state

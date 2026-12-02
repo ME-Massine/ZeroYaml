@@ -50,7 +50,11 @@ each Job through `JobStore.recordIfAbsent`,
 which atomically records it or returns the Job already recorded under its
 identity. A migrated Job keeps its pre-V4 identity when its backfilled
 prerequisites match the requested list. An unchanged inferred Maven plan
-therefore reuses both Jobs after upgrading.
+therefore reuses both Jobs after upgrading. The backfill makes a Job depend on
+every Job recorded before it in its run, so in a run that already held several
+plans, a migrated Job's prerequisites can differ from the plan's. A
+redelivered push for such a run records new Jobs for those steps, and they run
+again.
 
 It returns a `PipelineJobCreation` with a `PipelineJobReference` for every
 step's recorded Job, in order, and how many of them this call created. A
@@ -74,7 +78,7 @@ including Jobs for steps the revised plan drops.
 
 Each call writes one info log line with the pipeline identity and the created
 and total counts. The repository location and revision are not logged: the
-the model can receive a location with credentials, and the pipeline identity is enough to
+model can receive a location with credentials, and the pipeline identity is enough to
 correlate the Jobs with the push that produced them.
 
 ## Limits
