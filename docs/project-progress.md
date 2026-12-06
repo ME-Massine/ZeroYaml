@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-11-29 (Phase 3: #169 and #172 merged; #170 dependency-aware scheduling review fixes proposed)
+Last updated: 2026-12-06 (Phase 3: #169 and #172 merged; #170 migration replay fix proposed)
 
 Current phase: 3
 
@@ -105,6 +105,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   - `runner.v1`, the Control Plane, and Runner configuration are unchanged. Control Plane-initiated cancellation does not exist yet; when #171 adds it, cancelling the execution context reaches the same cleanup path.
 - Local validation for #172 on 2026-11-20: Go is not installed on the host, so the Runner was verified in the pinned `golang:1.27.1` image. `gofmt` reported no changes for the edited files, and `go vet ./...` and `go test -count=1 ./...` passed. With `ZEROYAML_RUNNER_DOCKER_TESTS=1`, the real-Docker `TestDockerExecution*` suite (5 tests and 11 subtests, including the existing log-capture tests) passed against Docker 29.2.1 through the mounted Docker socket, and no `io.zeroyaml.managed=true` container or volume remained afterwards. The Control Plane is unchanged, so its suite was not rerun.
 - Issue #170, dependency-aware multi-Job scheduling: proposed on branch `feat/issue-170-dependency-aware-scheduling`, not merged. See [`docs/architecture/execution-model.md`](./architecture/execution-model.md#dependency-aware-scheduling).
+  - V4 marks migrated jobs and reuses identities and recorded prerequisites for a matching legacy prefix. An unchanged replay no longer creates fresh jobs when the historical run contains multiple plan variants. The migration regression also checks that dropping a dependency requires a new identity.
   - `PipelineSchedule` (domain, pure) decides each recorded step from its Job state and dependencies: `Ready` when every dependency succeeded, `Blocked` with the dependencies still pending, `Skip` with the dependencies that failed, were cancelled, or were skipped (transitively), and `Running` or `Settled` otherwise. The same recorded state always gives the same decisions.
   - `PipelineProgression` now records every skip and dispatches every ready step in step order in one call, instead of walking steps by position and stopping at the first one. Independent steps are dispatched together; a failed, cancelled, or skipped step stops only the steps that depend on it. An abandoned dispatch cancels its Job and the schedule is recomputed so its dependents are skipped in the same call. For the inferred Maven pipeline (`test` depends on `build`) the dispatch order is unchanged; a failed `build` now leaves `test` `SKIPPED` instead of `CANCELLED`.
   - Execution model v1 gains the terminal Job state `SKIPPED` (`CREATED -> SKIPPED` only), set through `Job.skip`. It carries a completion time and no queue time, start time, Runner assignment, or failure. Status reports for a skipped Job are refused as `CONFLICT`. Skipping publishes no lifecycle event, as with cancellation.

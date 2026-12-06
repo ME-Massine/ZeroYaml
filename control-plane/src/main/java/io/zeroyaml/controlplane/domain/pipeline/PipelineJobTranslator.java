@@ -62,6 +62,12 @@ public final class PipelineJobTranslator {
 	 */
 	public List<PipelineJob> translate(Pipeline pipeline, Instant createdAt,
 			Map<JobId, List<JobId>> recordedDependencies) {
+		return translate(pipeline, createdAt, recordedDependencies, Map.of());
+	}
+
+	/** Preserves migrated identities only for a matching prefix in the old strict execution order. */
+	public List<PipelineJob> translate(Pipeline pipeline, Instant createdAt,
+			Map<JobId, List<JobId>> recordedDependencies, Map<JobId, Integer> legacyPositions) {
 		Objects.requireNonNull(pipeline, "pipeline must not be null");
 		Objects.requireNonNull(createdAt, "createdAt must not be null");
 		Objects.requireNonNull(recordedDependencies, "recordedDependencies must not be null");
@@ -69,19 +75,29 @@ public final class PipelineJobTranslator {
 		var jobs = new ArrayList<PipelineJob>(pipeline.steps().size());
 		var jobIdsByStep = new HashMap<String, JobId>();
 		var position = 1;
+		var legacyPrefix = true;
+		String previousStep = null;
 		for (var step : pipeline.steps()) {
 			// Pipeline guarantees every dependency names an earlier step, so it is already resolved.
 			var dependsOn = step.dependsOn().stream().map(jobIdsByStep::get).toList();
 			var seed = jobSeed(pipeline, step);
 			var originalId = jobId(seed);
 			var id = originalId;
-			if (!dependsOn.equals(recordedDependencies.getOrDefault(originalId, List.of()))) {
+			var legacyPosition = legacyPositions.get(originalId);
+			// Requiring the previous step (which itself follows the same rule) preserves the
+			// old strict order without mistaking a new parallel or reordered plan for a replay.
+			legacyPrefix = legacyPrefix && legacyPosition != null && legacyPosition == position
+					&& (previousStep == null || step.dependsOn().contains(previousStep));
+			if (legacyPrefix) {
+				dependsOn = recordedDependencies.get(originalId);
+			} else if (legacyPosition != null || !dependsOn.equals(recordedDependencies.getOrDefault(originalId, List.of()))) {
 				seed.append("|dependencies");
 				dependsOn.forEach(dependency -> append(seed, dependency.value().toString()));
 				id = jobId(seed);
 			}
 			var job = Job.create(id, pipeline.source(), step.execution(), createdAt);
 			jobIdsByStep.put(step.name(), job.id());
+			previousStep = step.name();
 			jobs.add(new PipelineJob(pipeline.id(), position++, step.name(), job, dependsOn));
 		}
 		return List.copyOf(jobs);

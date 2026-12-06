@@ -207,7 +207,7 @@ class JdbcJobStore implements JobStore {
 		Objects.requireNonNull(source, "source must not be null");
 		return jdbc.sql("""
 				SELECT r.pipeline_id, j.step_position, j.step_name, j.id, j.status, j.step_dependencies,
-				       j.runner_id IS NOT NULL AS runner_assigned
+				       j.runner_id IS NOT NULL AS runner_assigned, j.legacy_step_order
 				FROM job j JOIN pipeline_run r ON r.id = j.pipeline_run_id
 				WHERE r.pipeline_id = :pipelineId AND r.repository_location = :location AND r.revision = :revision
 				ORDER BY j.step_position, j.id
@@ -216,7 +216,7 @@ class JdbcJobStore implements JobStore {
 				.param("revision", source.revision())
 				.query((row, number) -> new PipelineStepStatus(toReference(row, number),
 						JobStatus.valueOf(row.getString("status")), fromDependenciesColumn(row.getString("step_dependencies")),
-						row.getBoolean("runner_assigned"))).list();
+						row.getBoolean("runner_assigned"), row.getBoolean("legacy_step_order"))).list();
 	}
 
 	@Override

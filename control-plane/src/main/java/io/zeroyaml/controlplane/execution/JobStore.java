@@ -65,9 +65,15 @@ public interface JobStore {
 	 * @param dependsOn Jobs that must succeed before the Job may start, as recorded when the
 	 *        Job was first linked to the pipeline; copied defensively
 	 * @param runnerAssigned whether the Job records a Runner assignment
+	 * @param legacyStepOrder whether V4 backfilled this step from the old strict order
 	 */
 	record PipelineStepStatus(PipelineJobReference reference, JobStatus status, List<JobId> dependsOn,
-			boolean runnerAssigned) {
+			boolean runnerAssigned, boolean legacyStepOrder) {
+
+		public PipelineStepStatus(PipelineJobReference reference, JobStatus status, List<JobId> dependsOn,
+				boolean runnerAssigned) {
+			this(reference, status, dependsOn, runnerAssigned, false);
+		}
 
 		public PipelineStepStatus {
 			Objects.requireNonNull(reference, "reference must not be null");

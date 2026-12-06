@@ -1,11 +1,15 @@
 package io.zeroyaml.controlplane.execution;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.net.URI;
 import java.sql.Types;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -24,6 +28,14 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import io.zeroyaml.controlplane.PostgresTestContainer;
+import io.zeroyaml.controlplane.domain.job.ExecutionDefinition;
+import io.zeroyaml.controlplane.domain.job.JobId;
+import io.zeroyaml.controlplane.domain.job.RepositoryReference;
+import io.zeroyaml.controlplane.domain.pipeline.Pipeline;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineJob;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineJobTranslator;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
 
 /**
  * Proves that {@code V4__add_step_dependencies_and_skipped_jobs.sql} gives Jobs
@@ -98,6 +110,42 @@ class StepDependencyMigrationTest {
 		assertEquals(jsonArray(firstBuild), dependencies(secondTest));
 		assertEquals(jsonArray(firstBuild, secondTest), dependencies(firstTest));
 		assertEquals(jsonArray(firstBuild, secondTest, firstTest), dependencies(secondBuild));
+	}
+
+	@Test
+	void reusesLegacyIdentitiesAfterBackfillEvenWithAnotherPlanInTheRun() {
+		var pipelineId = new PipelineId(UUID.fromString("7c1f8f6e-1a5d-4c55-8f0f-6f1d2f3c4b5a"));
+		var source = new RepositoryReference(URI.create("https://example.test/acme/app.git"), "abc123");
+		var build = new PipelineStep("build", new ExecutionDefinition(List.of("make"), "."));
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("make", "test"), "."), List.of("build"));
+		var parallelTest = new PipelineStep("test", test.execution());
+		var translator = new PipelineJobTranslator();
+		var now = Instant.parse("2026-01-01T10:00:00Z");
+		// The V3 identity was independent of declared dependencies.
+		var original = translator.translate(new Pipeline(pipelineId, source, List.of(build, parallelTest)), now);
+		var buildId = original.get(0).job().id();
+		var testId = original.get(1).job().id();
+		var alternateBuild = new JobId(UUID.fromString("00000000-0000-0000-0000-000000000001"));
+		var run = insertRun(pipelineId.value().toString());
+		insertJob(run, "build", 1, buildId.value().toString());
+		insertJob(run, "build", 1, alternateBuild.value().toString());
+		insertJob(run, "test", 2, testId.value().toString());
+
+		flyway("4").migrate();
+
+		assertEquals(jsonArray(alternateBuild.value(), buildId.value()), dependencies(testId.value()));
+		var recorded = Map.of(buildId, List.of(alternateBuild), testId, List.of(alternateBuild, buildId));
+		var positions = jdbc.sql("SELECT id, step_position FROM " + SCHEMA + ".job WHERE legacy_step_order")
+				.query((row, number) -> Map.entry(new JobId(row.getObject("id", UUID.class)), row.getInt("step_position")))
+				.list().stream().filter(entry -> recorded.containsKey(entry.getKey()))
+				.collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+		var replay = translator.translate(new Pipeline(pipelineId, source, List.of(build, test)), now, recorded, positions);
+		assertEquals(List.of(buildId, testId), replay.stream().map(PipelineJob::job).map(job -> job.id()).toList());
+		assertEquals(recorded.get(testId), replay.get(1).dependsOn());
+
+		var changed = translator.translate(new Pipeline(pipelineId, source, List.of(build, parallelTest)), now, recorded, positions);
+		assertNotEquals(testId, changed.get(1).job().id());
+		assertEquals(List.of(), changed.get(1).dependsOn());
 	}
 
 	private Flyway flyway(String target) {

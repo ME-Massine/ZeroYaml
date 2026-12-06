@@ -7,6 +7,7 @@
 -- records a Job that never ran because a dependency ended without success as
 -- SKIPPED.
 ALTER TABLE job ADD COLUMN step_dependencies JSONB;
+ALTER TABLE job ADD COLUMN legacy_step_order BOOLEAN NOT NULL DEFAULT false;
 
 -- Runs recorded before this migration were executed strictly in order: a Job
 -- started only after every Job recorded before it in its run, in
@@ -15,7 +16,8 @@ ALTER TABLE job ADD COLUMN step_dependencies JSONB;
 -- depends on exactly those predecessor Jobs, which keeps the order those runs
 -- were promised. A Job recorded first depends on nothing.
 UPDATE job
-SET step_dependencies = COALESCE((
+SET legacy_step_order = true,
+    step_dependencies = COALESCE((
     SELECT jsonb_agg(other.id::text ORDER BY other.step_position, other.id)
     FROM job other
     WHERE other.pipeline_run_id = job.pipeline_run_id

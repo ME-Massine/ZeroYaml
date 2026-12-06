@@ -65,6 +65,15 @@ Stop every Control Plane instance that predates V4 before applying it. The
 previous version inserts pipeline Jobs without `step_dependencies`, which the
 new constraint refuses, so it cannot record a push once V4 is applied.
 
+V4 marks backfilled Jobs as legacy so a replay in the same strict order
+can reuse the original identities and immutable prerequisites, including
+predecessors from older plans. Existing queued Jobs therefore continue under
+the ordering they had before upgrade; the replay neither clears their stored
+prerequisites nor creates a second copy that can bypass them. A plan moves to
+dependency-sensitive identities once its execution or strict order no longer
+matches the corresponding legacy prefix. V3 did not store plan-specific
+dependency graphs, so they are not reconstructed from historical rows.
+
 ### Roll back V4
 
 1. Before upgrading, stop the Control Plane and take a consistent PostgreSQL

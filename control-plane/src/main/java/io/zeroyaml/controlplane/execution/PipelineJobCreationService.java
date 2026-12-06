@@ -83,9 +83,12 @@ public class PipelineJobCreationService {
 	public PipelineJobCreation createJobs(Pipeline pipeline) {
 		Objects.requireNonNull(pipeline, "pipeline must not be null");
 
-		var recordedDependencies = jobs.findPipelineStepStatuses(pipeline.id(), pipeline.source()).stream()
+		var existing = jobs.findPipelineStepStatuses(pipeline.id(), pipeline.source());
+		var recordedDependencies = existing.stream()
 				.collect(Collectors.toMap(step -> step.reference().jobId(), JobStore.PipelineStepStatus::dependsOn));
-		var planned = translator.translate(pipeline, clock.instant(), recordedDependencies);
+		var legacyPositions = existing.stream().filter(JobStore.PipelineStepStatus::legacyStepOrder)
+				.collect(Collectors.toMap(step -> step.reference().jobId(), step -> step.reference().position()));
+		var planned = translator.translate(pipeline, clock.instant(), recordedDependencies, legacyPositions);
 		var recorded = new ArrayList<PipelineJobReference>(planned.size());
 		var createdCount = 0;
 		for (var pipelineJob : planned) {
