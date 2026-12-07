@@ -17,10 +17,14 @@ public record ExecutionDefinition(List<String> command, String workingDirectory)
 		if (command.isEmpty()) {
 			throw new IllegalArgumentException("command must contain at least one argument");
 		}
-		if (command.stream().anyMatch(argument -> argument == null || argument.isBlank())) {
-			throw new IllegalArgumentException("command arguments must not be blank");
+		// Preserve null entries until validation can report their indices.
+		command = command.stream().toList();
+		for (int index = 0; index < command.size(); index++) {
+			var argument = command.get(index);
+			if (argument == null || argument.isBlank()) {
+				throw new IllegalArgumentException("command[" + index + "] must not be blank");
+			}
 		}
-		command = List.copyOf(command);
 		workingDirectory = requireNonBlank(workingDirectory, "workingDirectory");
 	}
 

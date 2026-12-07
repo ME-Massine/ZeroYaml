@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -26,6 +27,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 import io.zeroyaml.controlplane.domain.event.RepositoryPushEvent;
 import io.zeroyaml.controlplane.domain.job.Job;
@@ -192,6 +201,19 @@ class PipelineOrchestratorTest {
 		assertTrue(runner.dispatched.isEmpty());
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = {"http:///acme/app.git", "https:acme/app.git", "https://:443/acme/app.git"})
+	void rejectsHostlessRemoteSourceBeforeRecordingOrDispatchingJobs(String location) {
+		connect(true);
+		source.paths = Set.of("pom.xml");
+		source.location = URI.create(location);
+
+		orchestrator.handle(push("delivery-hostless-source"));
+
+		assertTrue(runner.dispatched.isEmpty());
+		assertTrue(jobs.findBySource(new RepositoryReference(source.location, REVISION.value())).isEmpty());
+	}
+
 	@Test
 	void retriesRateLimitedPushAfterTheRequestedDelay() {
 		connect(true);
@@ -211,6 +233,52 @@ class PipelineOrchestratorTest {
 		retrying.retryQueued();
 		assertEquals(2, source.reads.get());
 		assertEquals(1, runner.dispatched.size());
+	}
+
+	@Test
+	void failedPlanValidationDoesNotDispatchOrInterruptTheRetryScan() {
+		connect(true);
+		var rejectedLocation = URI.create("file://nas/acme/app");
+		var rejectedSource = new RepositoryReference(rejectedLocation, REVISION.value());
+		var retrySource = mock(RepositorySource.class);
+		when(retrySource.location(REPOSITORY)).thenReturn(LOCATION, LOCATION, LOCATION,
+				URI.create("relative/path"), rejectedLocation, LOCATION);
+		when(retrySource.rootSnapshot(REPOSITORY, REVISION))
+				.thenThrow(
+						new RepositoryRateLimitedException("rate limited", Duration.ofMinutes(1)),
+						new RepositoryRateLimitedException("rate limited", Duration.ofMinutes(1)),
+						new RepositoryRateLimitedException("rate limited", Duration.ofMinutes(1)))
+				.thenReturn(new RepositorySnapshot(Set.of("pom.xml")));
+		var retryClock = mock(Clock.class);
+		when(retryClock.instant()).thenReturn(NOW);
+		var progression = spy(new PipelineProgression(jobs, selector, runner, clock));
+		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), retrySource,
+				ExecutionTestSupport.jobCreation(jobs, clock), progression, worker, retryClock);
+		retrying.handle(push("delivery-malformed-source"));
+		retrying.handle(push("delivery-unsupported-plan"));
+		retrying.handle(push("delivery-valid"));
+		assertTrue(runner.dispatched.isEmpty());
+
+		when(retryClock.instant()).thenReturn(NOW.plusSeconds(60));
+		var logger = (Logger) LoggerFactory.getLogger(PipelineOrchestrator.class);
+		var appender = new ListAppender<ILoggingEvent>();
+		appender.start();
+		logger.addAppender(appender);
+		try {
+			retrying.retryQueued();
+		} finally {
+			logger.detachAppender(appender);
+			appender.stop();
+		}
+
+		assertTrue(jobs.findBySource(rejectedSource).isEmpty());
+		assertEquals(List.of(SOURCE), runner.dispatched.stream().map(Job::repository).toList());
+		verify(progression).retryQueued();
+		assertTrue(appender.list.stream().anyMatch(event -> event.getLevel() == Level.ERROR
+				&& event.getFormattedMessage().equals("Pipeline work for push delivery delivery-malformed-source failed")));
+		assertTrue(appender.list.stream().anyMatch(event -> event.getLevel() == Level.WARN
+				&& event.getFormattedMessage().equals("Rejected execution plan for push delivery delivery-unsupported-plan"
+						+ " of acme/app at " + REVISION.value() + ": source.location file authority must be empty or localhost")));
 	}
 
 	@Test
@@ -288,12 +356,13 @@ class PipelineOrchestratorTest {
 
 		final AtomicInteger reads = new AtomicInteger();
 		volatile Set<String> paths = Set.of();
+		volatile URI location = LOCATION;
 		volatile boolean unavailable;
 		volatile boolean rateLimited;
 
 		@Override
 		public URI location(RepositoryIdentity repository) {
-			return URI.create("https://github.com/" + repository.fullName() + ".git");
+			return location;
 		}
 
 		@Override

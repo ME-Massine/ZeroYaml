@@ -102,6 +102,23 @@ class PipelineInferrerTest {
 		assertThrows(NullPointerException.class, () -> inferrer.infer(SOURCE, null));
 	}
 
+	@Test
+	void reportsTheStepIndexWithoutEchoingAnInvalidName() {
+		var failure = assertThrows(IllegalArgumentException.class,
+				() -> PipelineInferrer.step(1, "Invalid name", List.of(), List.of("mvn"), "test"));
+
+		assertEquals("steps[1]: name must be 1 to 64 lowercase letters, digits, '.', '_' or '-', "
+				+ "starting and ending with a letter or digit", failure.getMessage());
+	}
+
+	@Test
+	void reportsTheStepAndArgumentIndicesForABlankArgument() {
+		var failure = assertThrows(IllegalArgumentException.class,
+				() -> PipelineInferrer.step(1, "test", List.of(), List.of("mvn"), " "));
+
+		assertEquals("steps[1]: command[1] must not be blank", failure.getMessage());
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "", " ", "/pom.xml", "../pom.xml", "a/../pom.xml", "./pom.xml", "a//pom.xml", "a\\pom.xml", "a/" })
 	void rejectsMalformedSnapshotPaths(String path) {

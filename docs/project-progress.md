@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-11-20 (Phase 3: #169 merged; #172 workspace isolation and cleanup proposed)
+Last updated: 2026-12-06 (Phase 3 plan validation review follow-up in #288)
 
 Current phase: 3
 
@@ -12,7 +12,7 @@ Phase 1 — Foundation & Core Runtime is complete. Issue #33 and every child iss
 
 Phase 2 — GitHub Integration & First E2E Pipeline is complete (parent issue #34). The webhook endpoint (#16), signature verification (#17), repository connection model (#18), PostgreSQL repository metadata (#19), GitHub event normalization (#20), minimal pipeline model (#21), deterministic pipeline inference (#22), executable Job creation (#23, pull request #275), minimal healthy Runner selection (#24), Runner Docker sandbox (#25), execution status reporting (#27), execution/Job state persistence (#28, pull request #277), Job lifecycle event publishing (#29, pull request #278), Runner job logs (#26, pull request #276), first end-to-end scenario (#30, pull request #281), and the automated first-pipeline end-to-end test (#31, pull request #282) are merged into `main`. The local workflow runbook for #32 is merged through pull requests #267, #279, and #283; #283 aligns it with the #31 test and referenced #32 without closing it, and #32 was closed as completed on 2026-11-17 with its unexecuted runbook paths recorded as unverified. The bounded Runner-facing gRPC endpoint for #280 is merged through pull request #284. Issue #280, every other Phase 2 issue, and the parent issue #34 are closed.
 
-Phase 3 — Pipeline Lifecycle & Job Orchestration is the active delivery phase (parent issue #168). Its child issues are #169 (versioned execution model), #170 (dependency-aware scheduling), #171 (cancellation, timeouts, and retry), #172 (workspace isolation and cleanup), and #173 (plan validation before dispatch). Execution model v1 for #169 is merged through pull request #285 and the issue is closed. Workspace isolation and cleanup for #172 is proposed on branch `feat/issue-172-job-workspace-isolation` and is not merged. #170, #171, and #173 are open. Phases 4-7 remain locked backlog.
+Phase 3 — Pipeline Lifecycle & Job Orchestration is the active delivery phase (parent issue #168). Its child issues are #169 (versioned execution model), #170 (dependency-aware scheduling), #171 (cancellation, timeouts, and retry), #172 (workspace isolation and cleanup), and #173 (plan validation before dispatch). #169 and #172 are merged through pull requests #285 and #286 and are closed. #170 and #173 are proposed in pull requests #287 and #288. #171 is open. Phases 4-7 remain locked backlog.
 
 The status-reporting path for issue #27 is merged into `main`. `JobExecutionStatusService.ReportJobStatus` carries execution facts from a Runner back to the Control Plane, which owns authoritative Job state: a running report starts a queued Job, a terminal report completes it as succeeded or failed with a reason and, where available, an exit code. Duplicate, late, and contradicting reports are answered explicitly and never change recorded state, and a terminal report repeats the execution start time so a lost running report cannot strand a finished execution. Registration and execution-status RPCs share the existing `zeroyaml.registration.port` endpoint; the proposed #26 Job log service uses a separate mTLS listener. Since #25, the Runner sends these reports for every execution it starts.
 
@@ -98,12 +98,33 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   - Contract tests pin the cross-service mapping: `JobLifecycleStateContractTest` (Control Plane) and `TestLifecycleMappingCoversEveryRunnerV1State` (Runner) fail when `JobStatus`, `runner.v1` `JobLifecycleState`, and the Runner's `LifecycleState` drift apart. `JobStatusTest` and `PipelineStatusTest` check every transition pair against an independently written table.
   - `runner.v1`, the database schema, and orchestration behavior are unchanged. Dependencies are not persisted; orchestration still runs steps strictly by position, which satisfies every dependency.
 - Local validation for #169 on 2026-11-20: Runner `go vet ./...` and `go test ./...` passed. Control Plane `.\mvnw.cmd --batch-mode verify` ran 538 tests: 510 passed, 2 skipped, and the 26 Testcontainers tests (`ControlPlaneApplicationTests`, `JdbcJobStoreTest`, `JdbcRepositoryConnectionStoreTest`, `KafkaJobLifecycleEventPublisherIntegrationTest`) errored because no Docker daemon was running. The change touches no persistence or Spring wiring, but those tests must pass in CI before merge.
-- Issue #172, workspace isolation and cleanup per Job: proposed on branch `feat/issue-172-job-workspace-isolation`, not merged. See [`docs/architecture/runner-execution-sandbox.md`](./architecture/runner-execution-sandbox.md#workspace-isolation).
+- Issue #172, workspace isolation and cleanup per Job: merged through pull request #286 and closed. See [`docs/architecture/runner-execution-sandbox.md`](./architecture/runner-execution-sandbox.md#workspace-isolation).
   - The #25 sandbox already gave each execution its own workspace volume and removed every container and the volume on success, failure, timeout, and cancellation. Verification found one isolation gap: `docker volume create` succeeds for an existing name and keeps the first creator's labels, so a colliding execution ID or a leftover volume would have handed one execution another execution's workspace, and the removal by name after a failed create could have deleted it.
   - Each workspace volume now carries an `io.zeroyaml.workspace-claim` label with a random 32-character token. The Runner reads it back with `docker volume inspect` before any container mounts the volume. Any other value stops the execution as `EXECUTION_ERROR` without mounting or removing the volume; a failed inspect leaves the volume labelled for manual cleanup. The removal after a failed create applies the same check. The claim is read with a context detached from the execution, so a cancellation during the create still cleans up the execution's own volume.
   - Tests: unit tests with the scripted Docker CLI cover the claim label, the check running before the first container, a volume claimed by another execution, a failed create next to another execution's volume, a failed inspect, and a cancellation during the create. Opt-in real-Docker tests (`ZEROYAML_RUNNER_DOCKER_TESTS=1`) now also cover cleanup after a cancellation while the Job container runs and after a failed checkout, two concurrent executions that each see only their own workspace and mount only their own volume, and an execution whose workspace name is already taken.
   - `runner.v1`, the Control Plane, and Runner configuration are unchanged. Control Plane-initiated cancellation does not exist yet; when #171 adds it, cancelling the execution context reaches the same cleanup path.
 - Local validation for #172 on 2026-11-20: Go is not installed on the host, so the Runner was verified in the pinned `golang:1.27.1` image. `gofmt` reported no changes for the edited files, and `go vet ./...` and `go test -count=1 ./...` passed. With `ZEROYAML_RUNNER_DOCKER_TESTS=1`, the real-Docker `TestDockerExecution*` suite (5 tests and 11 subtests, including the existing log-capture tests) passed against Docker 29.2.1 through the mounted Docker socket, and no `io.zeroyaml.managed=true` container or volume remained afterwards. The Control Plane is unchanged, so its suite was not rerun.
+- Issue #173, plan validation before dispatch: proposed in pull request #288 from
+  branch `feat/issue-173-validate-execution-plans`. The Control Plane reports
+  invalid dependencies and unsupported source or step fields before recording
+  any Jobs. Review follow-up rejects `file` sources with a non-local authority
+  or a non-absolute path, identifies malformed inferred steps by position, and
+  isolates failures of individual pushes so the retry scan still processes
+  the remaining pushes and queued Jobs. Tests check the delivery-specific log
+  messages and that dispatch proceeds only for the valid push.
+  - Review follow-up rejects HTTP and HTTPS source URLs without a host. The
+    regression test confirms no Jobs are recorded or dispatched for those URLs.
+  - Local review verification on 2026-11-28 passed all 553 Control Plane
+    tests with end-to-end tests enabled. Runner `go test ./...` passed.
+  - Local review verification on 2026-11-29 passed all 563 Control Plane
+    tests (none skipped) with `ZEROYAML_E2E_TESTS=1` and
+    `.\mvnw.cmd --batch-mode verify`. Runner `go test ./...` and
+    repository `git diff --check` passed.
+  - Local review verification on 2026-12-05 passed all 566 Control Plane
+    tests with `ZEROYAML_E2E_TESTS=1` and `.\mvnw.cmd --batch-mode verify`.
+    Runner `go test ./...` and repository `git diff --check` passed.
+  - Hosted CI and PR Automation passed at `fbb7bdf`. The validation guide now
+    records the HTTP(S) host requirement alongside the existing file URI rules.
 - Issue #280, bounded Runner-facing gRPC endpoint: merged through pull request #284 and closed.
   - `RunnerFacingGrpcServer` now runs calls on a fixed pool of 8 worker threads with a 256-task queue instead of grpc-java's unbounded cached executor. It admits at most 64 concurrent calls, answering the rest `RESOURCE_EXHAUSTED`, and allows 8 concurrent streams per connection. A task beyond the queue is rejected and its stream reset. The listener stays plaintext and unauthenticated until Phase 6.
   - `JobLogCallLimit` moved to `io.zeroyaml.controlplane.grpc` as `ConcurrentCallLimit`, which takes the listener name for its refusal text, and the executor factory both listeners use is now `BoundedGrpcExecutor`. The mTLS log listener keeps its existing bounds and refusal text.
@@ -142,8 +163,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Provide a read-only `ZEROYAML_GITHUB_API_TOKEN` wherever private repositories are connected. Without it, the Git Trees API answers `404` and no Jobs are created.
 - Carry the Job image and timeout in the `runner.v1` contract so they come from the Job definition instead of Runner configuration; this is a cross-service contract change that needs its own issue.
 - Create the `zeroyaml.job-lifecycle.v1` topic with chosen partitions and retention in any environment other than local before enabling publication there.
-- Review and merge the #172 workspace isolation and cleanup change, then close #172.
-- Continue Phase 3 in dependency order: plan validation before dispatch (#173), dependency-aware scheduling (#170, which also needs to persist step dependencies), then cancellation, timeouts, and retry (#171). Control Plane-initiated cancellation from #171 must cancel the Runner execution context so that the #172 cleanup path runs.
+- Finish review of plan validation (#173, pull request #288) and dependency-aware scheduling (#170, pull request #287), then continue with cancellation, timeouts, and retry (#171). Control Plane-initiated cancellation from #171 must cancel the Runner execution context so the #172 cleanup path runs.
 
 ## Risks and blockers
 

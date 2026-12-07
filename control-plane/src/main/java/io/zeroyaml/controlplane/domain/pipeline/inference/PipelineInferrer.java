@@ -2,6 +2,7 @@ package io.zeroyaml.controlplane.domain.pipeline.inference;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -68,14 +69,18 @@ public final class PipelineInferrer {
 	private static Pipeline mavenPipeline(RepositoryReference source, boolean hasWrapper) {
 		var maven = hasWrapper ? List.of("sh", MAVEN_WRAPPER) : List.of("mvn");
 		return new Pipeline(deterministicId(source), source, List.of(
-				step("build", List.of(), maven, "--batch-mode", "-DskipTests", "package"),
-				step("test", List.of("build"), maven, "--batch-mode", "test")));
+				step(0, "build", List.of(), maven, "--batch-mode", "-DskipTests", "package"),
+				step(1, "test", List.of("build"), maven, "--batch-mode", "test")));
 	}
 
-	private static PipelineStep step(String name, List<String> dependsOn, List<String> executable, String... arguments) {
+	static PipelineStep step(int index, String name, List<String> dependsOn, List<String> executable, String... arguments) {
 		var command = new ArrayList<>(executable);
-		command.addAll(List.of(arguments));
-		return new PipelineStep(name, new ExecutionDefinition(command, "."), dependsOn);
+		command.addAll(Arrays.asList(arguments));
+		try {
+			return new PipelineStep(name, new ExecutionDefinition(command, "."), dependsOn);
+		} catch (IllegalArgumentException | NullPointerException ex) {
+			throw new IllegalArgumentException("steps[" + index + "]: " + ex.getMessage(), ex);
+		}
 	}
 
 	private static PipelineId deterministicId(RepositoryReference source) {
