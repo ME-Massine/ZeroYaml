@@ -40,10 +40,17 @@ The push is then processed on the orchestrator's worker thread:
    branch is not a filter.
 2. The commit's root file listing is read through the `RepositorySource`.
 3. `PipelineInferrer` maps the listing to a pipeline. An unsupported or
-   ambiguous repository is logged and records no Job.
-4. `PipelineJobCreationService` records one Job per step. A redelivered push
-   records nothing new, because Job creation is idempotent.
-5. `PipelineProgression` dispatches every step that is ready.
+   ambiguous repository is logged and records no Job. A failure constructing
+   the inferred plan ends processing of that push and is logged with its
+   delivery ID.
+4. `PipelineJobCreationService` validates the source and every step before
+   recording one Job per step. HTTP and HTTPS source URLs must have a host.
+   If validation rejects the plan, the worker logs a warning with the delivery
+   ID, repository, revision, and field, then ends processing of that push. A
+   redelivered valid push records nothing new, because Job creation is
+   idempotent.
+5. `PipelineProgression` dispatches every step that is ready after Job
+   creation succeeds.
 
 ## Repository listing
 
@@ -147,6 +154,9 @@ least one minute of delay and exponential backoff. Numeric `Retry-After` and
 `X-RateLimit-Reset` values can lengthen that delay. Pending retries are bounded
 to 64 and live only in the Control Plane process; shutdown, excessive delays,
 or exhausted attempts require redelivery.
+The worker handles each due push independently. A failed push is logged with
+its delivery ID, and the scan continues with the remaining due pushes and
+queued Jobs. Redelivery is required to try a failed push again.
 
 Second, `RunJob` is sent to the configured Runner endpoint. The assignment
 already exists, so a Runner that reports `RUNNING` before its acknowledgment

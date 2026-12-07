@@ -32,15 +32,41 @@ pipelines. The link also carries the resolved prerequisite Job identities.
 
 - **Order** is the order of `Pipeline.steps()`, never sorted or reordered. It
   does not depend on timestamps, which are equal within one call.
-- **Validity** comes from the model: a pipeline with no steps, a duplicate step
-  name, an invalid step name, or an empty or blank command cannot be
-  constructed, so every step that reaches translation is executable.
+- **Validity** comes from the model's graph and field checks and the
+  application's source and execution checks before translation.
 - **Identity** is deterministic and covers the Job definition, so an identity
   always means one definition. Step names are unique within a pipeline, so the
   identities in one pipeline are distinct. The same step name in another
   pipeline, or the same step with another command, working directory, source,
   or prerequisite Job, gives another identity. Length prefixes keep argument boundaries
   (`make test` against `make`, `test`) from sharing an identity.
+
+## Validation before recording
+
+The model rejects invalid dependency graphs and reports malformed fields
+during construction. Inference identifies the zero-based position of a step
+that fails construction. A blank command argument also includes its argument
+index, and a blank directory identifies `workingDirectory`.
+
+Before translation, `PipelineJobCreationService.createJobs` checks the
+source and every step. The source scheme must be `https`, `http`, or `file`.
+An `http` or `https` URI must have a host. A `file` URI must have an empty
+or `localhost` authority and an absolute path.
+A trimmed revision must start with an ASCII letter or digit, contain only
+ASCII letters, digits, or `._/-`, and be at most 255 characters. Commands must
+have nonblank arguments without NUL characters. Working directories must be
+repository-relative, contain no colon or NUL, and have no `..` path segment.
+Both slash styles are checked. Source errors name the field, and errors in
+this step check name the step and field, including the index of a rejected
+argument.
+
+Both checks run before recording Jobs or emitting acceptance events. The
+worker logs a Job creation rejection at WARN with the delivery, repository
+identity, revision, and field. A failure during inference is logged with the
+delivery ID. Either outcome stops processing that push before dispatch, and
+the retry scan continues with the remaining pushes and queued Jobs. The
+Runner checks the local source root, resolves paths on its host, and
+determines whether the image, executable, and checked-out files are available.
 
 ## Recording and idempotency (application)
 
@@ -78,7 +104,7 @@ including Jobs for steps the revised plan drops.
 
 Each call writes one info log line with the pipeline identity and the created
 and total counts. The repository location and revision are not logged: the
-model can receive a location with credentials, and the pipeline identity is enough to
+location may include credentials, and the pipeline identity is enough to
 correlate the Jobs with the push that produced them.
 
 ## Limits

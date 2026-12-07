@@ -38,9 +38,9 @@ cross-service contract change.
 
 ## Validation rules
 
-Construction is the validation point, and an invalid value is rejected with
-`IllegalArgumentException` (`NullPointerException` for a missing required
-object). An existing `Pipeline` is therefore always executable.
+Construction validates the full dependency graph. It rejects invalid values
+with `IllegalArgumentException` and missing required objects with
+`NullPointerException`.
 
 - A pipeline must have an identity, a source, and at least one step.
 - A pipeline must not have more than 50 steps, which keeps the Jobs created from
@@ -51,10 +51,13 @@ object). An existing `Pipeline` is therefore always executable.
   `-`, starting and ending with a letter or digit. Names are never trimmed or
   case-folded, so `unit-test` and `unit_test` are different steps.
 - A step's command and working directory follow the Job model's
-  `ExecutionDefinition` rules.
+  `ExecutionDefinition` rules. Before recording any Jobs, the Control Plane
+  also validates the source and every step against Runner requirements.
+  See [Pipeline Job creation](./pipeline-job-creation.md#validation-before-recording).
 - A dependency follows the step name format, is listed at most once, does not
-  name its own step, and names an earlier step of the pipeline. The rejection
-  message names the step and the dependency.
+  name its own step, and names an earlier step of the pipeline. A dependency on
+  an unknown step, a cycle, and a dependency on a later step each produce a
+  distinct error that names the affected step and dependency.
 
 ## Ordering and identity
 

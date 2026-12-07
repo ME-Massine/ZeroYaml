@@ -68,7 +68,9 @@ class PipelineTest {
 	void rejectsNullStep() {
 		var steps = Arrays.asList(step("build", "make"), null);
 
-		assertThrows(NullPointerException.class, () -> new Pipeline(PipelineId.newId(), SOURCE, steps));
+		var failure = assertThrows(NullPointerException.class, () -> new Pipeline(PipelineId.newId(), SOURCE, steps));
+
+		assertEquals("steps[1] must not be null", failure.getMessage());
 	}
 
 	@Test
@@ -142,7 +144,7 @@ class PipelineTest {
 		var failure = assertThrows(IllegalArgumentException.class,
 				() -> new Pipeline(PipelineId.newId(), SOURCE, List.of(test, step("build", "make"))));
 
-		assertEquals("step test depends on build, which is not an earlier step", failure.getMessage());
+		assertEquals("step test dependsOn requires step build to appear earlier", failure.getMessage());
 	}
 
 	@Test
@@ -152,7 +154,20 @@ class PipelineTest {
 		var failure = assertThrows(IllegalArgumentException.class,
 				() -> new Pipeline(PipelineId.newId(), SOURCE, List.of(step("build", "make"), test)));
 
-		assertEquals("step test depends on compile, which is not an earlier step", failure.getMessage());
+		assertEquals("step test dependsOn references unknown step compile", failure.getMessage());
+	}
+
+	@Test
+	void rejectsCycleInALaterPartOfThePlanAndNamesTheClosingDependency() {
+		var independent = step("lint", "make", "lint");
+		var build = new PipelineStep("build", independent.execution(), List.of("test"));
+		var test = new PipelineStep("test", independent.execution(), List.of("package"));
+		var packaging = new PipelineStep("package", independent.execution(), List.of("build"));
+
+		var failure = assertThrows(IllegalArgumentException.class,
+				() -> new Pipeline(PipelineId.newId(), SOURCE, List.of(independent, build, test, packaging)));
+
+		assertEquals("step package dependsOn creates a cycle through step build", failure.getMessage());
 	}
 
 	private static List<PipelineStep> steps(int count) {

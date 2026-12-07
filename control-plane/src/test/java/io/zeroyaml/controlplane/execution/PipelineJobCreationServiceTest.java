@@ -22,6 +22,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import io.zeroyaml.controlplane.domain.job.ExecutionDefinition;
 import io.zeroyaml.controlplane.domain.job.Job;
@@ -71,6 +74,105 @@ class PipelineJobCreationServiceTest {
 			assertEquals(JobStatus.CREATED, recorded.status());
 			assertEquals(NOW, recorded.createdAt());
 		}
+	}
+
+	@Test
+	void recordsStepWithSupportedNestedWorkingDirectory() {
+		var execution = new ExecutionDefinition(List.of("./mvnw", "verify"), "modules\\service");
+		var pipeline = pipeline(new PipelineStep("test", execution));
+
+		var creation = service.createJobs(pipeline);
+
+		assertEquals(execution, jobs.find(creation.jobs().getFirst().jobId()).orElseThrow().execution());
+	}
+
+	@Test
+	void rejectsUnsupportedSourceSchemeWithoutRecordingJobs() {
+		var source = new RepositoryReference(URI.create("ssh://example.test/acme/service.git"), SOURCE.revision());
+		var pipeline = new Pipeline(PIPELINE_ID, source, List.of(step("build", "make")));
+
+		var failure = assertThrows(InvalidExecutionPlanException.class, () -> service.createJobs(pipeline));
+
+		assertEquals("source.location scheme must be https, http, or file", failure.getMessage());
+		assertTrue(jobs.findByPipeline(PIPELINE_ID, source).isEmpty());
+		assertTrue(published.isEmpty());
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"file://nas/acme/app, authority must be empty or localhost",
+			"file://localhost:80/acme/app, authority must be empty or localhost",
+			"file:acme/app, path must be absolute",
+			"file://localhost, path must be absolute",
+			"file:///C:relative, path must be absolute"
+	})
+	void rejectsUnsupportedFileLocationsWithoutRecordingJobs(String location, String reason) {
+		var source = new RepositoryReference(URI.create(location), SOURCE.revision());
+		var pipeline = new Pipeline(PIPELINE_ID, source, List.of(step("build", "make")));
+
+		var failure = assertThrows(InvalidExecutionPlanException.class, () -> service.createJobs(pipeline));
+
+		assertEquals("source.location file " + reason, failure.getMessage());
+		assertTrue(jobs.findByPipeline(PIPELINE_ID, source).isEmpty());
+		assertTrue(published.isEmpty());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"file:///srv/acme/app", "file://localhost/srv/acme/app", "file:///C:/src/acme/app"})
+	void acceptsFileLocationsWithALocalAuthorityAndAnAbsolutePath(String location) {
+		var source = new RepositoryReference(URI.create(location), SOURCE.revision());
+		var pipeline = new Pipeline(PIPELINE_ID, source, List.of(step("build", "make")));
+
+		assertEquals(1, service.createJobs(pipeline).createdCount());
+	}
+
+	@Test
+	void acceptsSupportedSourceSchemeAndRevisionAtLengthLimit() {
+		var source = new RepositoryReference(URI.create("HTTP://example.test/acme/service.git"),
+				"\u00a0refs/heads/" + "a".repeat(244) + "\u00a0");
+		var pipeline = new Pipeline(PIPELINE_ID, source, List.of(step("build", "make")));
+
+		assertEquals(1, service.createJobs(pipeline).createdCount());
+	}
+
+	@Test
+	void rejectsUnsupportedSourceRevisionsWithoutRecordingJobs() {
+		for (var revision : List.of("-invalid", "refs/heads/with space", "a".repeat(256))) {
+			var source = new RepositoryReference(SOURCE.location(), revision);
+			var pipeline = new Pipeline(PIPELINE_ID, source, List.of(step("build", "make")));
+
+			var failure = assertThrows(InvalidExecutionPlanException.class, () -> service.createJobs(pipeline));
+
+			assertTrue(failure.getMessage().startsWith("source.revision "));
+			assertTrue(jobs.findByPipeline(PIPELINE_ID, source).isEmpty());
+			assertTrue(published.isEmpty());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"/etc", "C:\\work", "modules\\..\\service", "modules/name:part", "\u00a0/etc", "\u00a0", "dir\0name"})
+	void rejectsUnsupportedWorkingDirectoryBeforeRecordingAnyJob(String directory) {
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("make"), directory), List.of("build"));
+		var pipeline = pipeline(step("build", "make"), test);
+
+		var failure = assertThrows(InvalidExecutionPlanException.class, () -> service.createJobs(pipeline));
+
+		assertTrue(failure.getMessage().startsWith("step test execution.workingDirectory "));
+		assertTrue(jobs.findByPipeline(pipeline.id(), pipeline.source()).isEmpty());
+		assertTrue(published.isEmpty());
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {"arg\0value", "\u00a0"})
+	void rejectsUnsupportedCommandArgumentBeforeRecordingAnyJob(String argument) {
+		var test = step("test", "make", argument);
+		var pipeline = pipeline(step("build", "make"), test);
+
+		var failure = assertThrows(InvalidExecutionPlanException.class, () -> service.createJobs(pipeline));
+
+		assertTrue(failure.getMessage().startsWith("step test execution.command[1] "));
+		assertTrue(jobs.findByPipeline(pipeline.id(), pipeline.source()).isEmpty());
+		assertTrue(published.isEmpty());
 	}
 
 	@Test

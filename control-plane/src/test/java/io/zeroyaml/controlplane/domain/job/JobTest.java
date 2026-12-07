@@ -212,8 +212,9 @@ class JobTest {
 				() -> new RepositoryReference(URI.create("https://git.example/repository"), " "));
 		assertThrows(IllegalArgumentException.class,
 				() -> new ExecutionDefinition(List.of(), "/workspace"));
-		assertThrows(IllegalArgumentException.class,
+		var blankArgument = assertThrows(IllegalArgumentException.class,
 				() -> new ExecutionDefinition(List.of("go", " "), "/workspace"));
+		assertEquals("command[1] must not be blank", blankArgument.getMessage());
 		assertThrows(IllegalArgumentException.class,
 				() -> new ExecutionDefinition(List.of("go", "test"), " "));
 		assertThrows(IllegalArgumentException.class,

@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-06 (Phase 3: #169 and #172 merged; #170 migration replay fix proposed)
+Last updated: 2026-12-07 (Phase 3: #173 merged through #288; #170 updated with main in #287)
 
 Current phase: 3
 
@@ -12,7 +12,7 @@ Phase 1 — Foundation & Core Runtime is complete. Issue #33 and every child iss
 
 Phase 2 — GitHub Integration & First E2E Pipeline is complete (parent issue #34). The webhook endpoint (#16), signature verification (#17), repository connection model (#18), PostgreSQL repository metadata (#19), GitHub event normalization (#20), minimal pipeline model (#21), deterministic pipeline inference (#22), executable Job creation (#23, pull request #275), minimal healthy Runner selection (#24), Runner Docker sandbox (#25), execution status reporting (#27), execution/Job state persistence (#28, pull request #277), Job lifecycle event publishing (#29, pull request #278), Runner job logs (#26, pull request #276), first end-to-end scenario (#30, pull request #281), and the automated first-pipeline end-to-end test (#31, pull request #282) are merged into `main`. The local workflow runbook for #32 is merged through pull requests #267, #279, and #283; #283 aligns it with the #31 test and referenced #32 without closing it, and #32 was closed as completed on 2026-11-17 with its unexecuted runbook paths recorded as unverified. The bounded Runner-facing gRPC endpoint for #280 is merged through pull request #284. Issue #280, every other Phase 2 issue, and the parent issue #34 are closed.
 
-Phase 3 — Pipeline Lifecycle & Job Orchestration is the active delivery phase (parent issue #168). Its child issues are #169 (versioned execution model), #170 (dependency-aware scheduling), #171 (cancellation, timeouts, and retry), #172 (workspace isolation and cleanup), and #173 (plan validation before dispatch). Execution model v1 for #169 is merged through pull request #285 and the issue is closed. Workspace isolation and cleanup for #172 is merged through pull request #286 and the issue is closed. Dependency-aware scheduling for #170 is proposed on branch `feat/issue-170-dependency-aware-scheduling` and is not merged. #170, #171, and #173 are open. Phases 4-7 remain locked backlog.
+Phase 3 — Pipeline Lifecycle & Job Orchestration is the active delivery phase (parent issue #168). Its child issues are #169 (versioned execution model), #170 (dependency-aware scheduling), #171 (cancellation, timeouts, and retry), #172 (workspace isolation and cleanup), and #173 (plan validation before dispatch). #169, #172, and #173 are merged through pull requests #285, #286, and #288 and are closed. Dependency-aware scheduling for #170 is proposed in pull request #287 from branch `feat/issue-170-dependency-aware-scheduling` and is not merged. #170 and #171 are open. Phases 4-7 remain locked backlog.
 
 The status-reporting path for issue #27 is merged into `main`. `JobExecutionStatusService.ReportJobStatus` carries execution facts from a Runner back to the Control Plane, which owns authoritative Job state: a running report starts a queued Job, a terminal report completes it as succeeded or failed with a reason and, where available, an exit code. Duplicate, late, and contradicting reports are answered explicitly and never change recorded state, and a terminal report repeats the execution start time so a lost running report cannot strand a finished execution. Registration and execution-status RPCs share the existing `zeroyaml.registration.port` endpoint; the proposed #26 Job log service uses a separate mTLS listener. Since #25, the Runner sends these reports for every execution it starts.
 
@@ -148,6 +148,28 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Local validation of the third #170 review fixes on 2026-11-28: Control Plane `./mvnw --batch-mode verify` passed 592 tests (0 failures, 0 errors, 2 skipped: the opt-in `FirstPipelineEndToEndTest`), including the PostgreSQL and Kafka Testcontainers tests, from a separate Git worktree; only this file changed afterwards. The fixes change no Runner or `proto/` file, so the Runner suite was not re-run.
 - Local validation of the fourth #170 review fixes on 2026-11-28: Control Plane `./mvnw --batch-mode verify` passed 598 tests (0 failures, 0 errors, 2 skipped: the opt-in `FirstPipelineEndToEndTest`), including the PostgreSQL and Kafka Testcontainers tests, from a separate Git worktree; only this file changed afterwards. The fixes change no Runner or `proto/` file, so the Runner suite was not re-run.
 - Local validation of the #170 review follow-up on 2026-11-29: `$env:ZEROYAML_E2E_TESTS = '1'; .\mvnw.cmd --batch-mode verify` passed all 601 tests on the final run, including PostgreSQL, Kafka, and both opt-in end-to-end tests. A preceding run timed out at Runner registration after the Runner reported its Docker daemon unavailable. Runner `go vet ./...` and `go test ./...` passed. A disposable PostgreSQL 17 rollback rehearsal restored V3 constraints and Flyway history and then reapplied V4. `git diff --check` passed.
+- Pull request #287 merged `main` after #288 on 2026-12-07. Conflicts were limited to imports in `PipelineJobCreationService.java`, wording in `pipeline-job-creation.md` and `pipeline-orchestration.md`, and this file. The orchestration steps keep the #173 validation path and the #170 dispatch of every ready step.
+- Issue #173, plan validation before dispatch: merged through pull request #288
+  on 2026-12-07 and closed. The Control Plane reports
+  invalid dependencies and unsupported source or step fields before recording
+  any Jobs. Review follow-up rejects `file` sources with a non-local authority
+  or a non-absolute path, identifies malformed inferred steps by position, and
+  isolates failures of individual pushes so the retry scan still processes
+  the remaining pushes and queued Jobs. Tests check the delivery-specific log
+  messages and that dispatch proceeds only for the valid push.
+  - Review follow-up rejects HTTP and HTTPS source URLs without a host. The
+    regression test confirms no Jobs are recorded or dispatched for those URLs.
+  - Local review verification on 2026-11-28 passed all 553 Control Plane
+    tests with end-to-end tests enabled. Runner `go test ./...` passed.
+  - Local review verification on 2026-11-29 passed all 563 Control Plane
+    tests (none skipped) with `ZEROYAML_E2E_TESTS=1` and
+    `.\mvnw.cmd --batch-mode verify`. Runner `go test ./...` and
+    repository `git diff --check` passed.
+  - Local review verification on 2026-12-05 passed all 566 Control Plane
+    tests with `ZEROYAML_E2E_TESTS=1` and `.\mvnw.cmd --batch-mode verify`.
+    Runner `go test ./...` and repository `git diff --check` passed.
+  - Hosted CI and PR Automation passed at `fbb7bdf`. The validation guide now
+    records the HTTP(S) host requirement alongside the existing file URI rules.
 - Issue #280, bounded Runner-facing gRPC endpoint: merged through pull request #284 and closed.
   - `RunnerFacingGrpcServer` now runs calls on a fixed pool of 8 worker threads with a 256-task queue instead of grpc-java's unbounded cached executor. It admits at most 64 concurrent calls, answering the rest `RESOURCE_EXHAUSTED`, and allows 8 concurrent streams per connection. A task beyond the queue is rejected and its stream reset. The listener stays plaintext and unauthenticated until Phase 6.
   - `JobLogCallLimit` moved to `io.zeroyaml.controlplane.grpc` as `ConcurrentCallLimit`, which takes the listener name for its refusal text, and the executor factory both listeners use is now `BoundedGrpcExecutor`. The mTLS log listener keeps its existing bounds and refusal text.
@@ -186,8 +208,8 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Provide a read-only `ZEROYAML_GITHUB_API_TOKEN` wherever private repositories are connected. Without it, the Git Trees API answers `404` and no Jobs are created.
 - Carry the Job image and timeout in the `runner.v1` contract so they come from the Job definition instead of Runner configuration; this is a cross-service contract change that needs its own issue.
 - Create the `zeroyaml.job-lifecycle.v1` topic with chosen partitions and retention in any environment other than local before enabling publication there.
-- Review the #170 dependency-aware scheduling change (two approvals required), merge it, and close #170.
-- Continue Phase 3 with plan validation before dispatch (#173) and cancellation, timeouts, and retry (#171). #171 also derives and records the run status from Job outcomes, including whether a run that both failed and was cancelled ends `FAILED` or `CANCELLED`. Control Plane-initiated cancellation from #171 must cancel the Runner execution context so that the #172 cleanup path runs.
+- Review the #170 dependency-aware scheduling change (two approvals required), merge pull request #287, and close #170.
+- Continue Phase 3 with cancellation, timeouts, and retry (#171). #171 also derives and records the run status from Job outcomes, including whether a run that both failed and was cancelled ends `FAILED` or `CANCELLED`. Control Plane-initiated cancellation from #171 must cancel the Runner execution context so that the #172 cleanup path runs.
 
 ## Risks and blockers
 
