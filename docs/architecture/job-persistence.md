@@ -13,7 +13,7 @@ earlier Jobs retain their definition and lifecycle state, as specified by issue
 #23. When unchanged steps move, their stored positions follow the latest
 recorded request for each step. The run row groups these Jobs and does not
 claim a separate pipeline outcome. Pipeline orchestration (#30) dispatches the steps
-in order; see [Pipeline orchestration](./pipeline-orchestration.md). The later pipeline lifecycle work decides how to resolve superseded or
+in dependency order; see [Pipeline orchestration](./pipeline-orchestration.md). The later pipeline lifecycle work decides how to resolve superseded or
 stopped plans.
 
 `JdbcJobStore.update` locks one Job row with `SELECT ... FOR UPDATE` and applies
@@ -43,3 +43,51 @@ rollback to application code that predates issue #28 leaves the new tables
 unused; dropping them would discard run history, so any schema rollback needs
 an explicit export or retention decision first. PostgreSQL remains the only
 required state service for this feature; Redis and Kafka are not involved.
+
+`V4__add_step_dependencies_and_skipped_jobs.sql` (#170) adds
+`step_dependencies`, a JSON array of Job identities (UUID strings), to every
+pipeline Job, and a null value to every Job outside a pipeline. Each identity is
+the Job that the same plan created for a step depended on, so Jobs of different
+plans for one step name never satisfy or block each other.
+`findPipelineStepStatuses` returns the dependencies with each step's status and
+whether the Job is assigned to a Runner, so dependency-aware scheduling decides
+from the database alone after a restart. A Job keeps the prerequisites set
+when it was first linked. A revised plan with different prerequisites gets a
+different Job identity, and the same change propagates to its dependents. The
+migration backfills existing pipeline Jobs so each one depends on exactly the
+Jobs recorded before it in its run, in `(step_position, id)` order, including
+an earlier Job with the same step name; that is the strict order those runs
+were executed in. It also
+allows the `SKIPPED` status: a skipped Job has a completion time but no queue
+time, start time, Runner assignment, or failure.
+
+Stop every Control Plane instance that predates V4 before applying it. The
+previous version inserts pipeline Jobs without `step_dependencies`, which the
+new constraint refuses, so it cannot record a push once V4 is applied.
+
+V4 marks backfilled Jobs as legacy so a replay in the same strict order
+can reuse the original identities and immutable prerequisites, including
+predecessors from older plans. Existing queued Jobs therefore continue under
+the ordering they had before upgrade; the replay neither clears their stored
+prerequisites nor creates a second copy that can bypass them. A plan moves to
+dependency-sensitive identities once its execution or strict order no longer
+matches the corresponding legacy prefix. V3 did not store plan-specific
+dependency graphs, so they are not reconstructed from historical rows.
+
+### Roll back V4
+
+1. Before upgrading, stop the Control Plane and take a consistent PostgreSQL
+   backup of the complete V3 database, including `flyway_schema_history`.
+2. To roll back, stop all V4 Control Plane instances and retain a separate
+   backup of the current database for recovery of writes made since the V3
+   backup. Restore the V3 backup into an empty database, including the schema,
+   data, and Flyway history from the same snapshot.
+3. Verify the restored history ends at successful version `3` and contains
+   no V4 entry. Verify that `job.step_dependencies` is absent and that the
+   V3 Job constraints were restored. Point the V3 Control Plane at the
+   restored database and start it.
+4. For a subsequent upgrade, stop V3 and start the V4 release against the
+   restored database. Flyway applies V4 because it is absent from history.
+
+The restored database contains writes through the pre-upgrade backup. Recovery
+of later writes from the retained backup requires a separate reconciliation.

@@ -3,7 +3,7 @@
 Pipeline orchestration joins the Phase 2 building blocks into the first
 end-to-end scenario (#30). A verified GitHub push for a connected repository
 becomes an inferred pipeline. Its steps become Jobs, and each Job is dispatched
-to a healthy Runner in order. The Runner executes the Job in Docker and reports
+to a healthy Runner once the steps it depends on succeeded (#170). The Runner executes the Job in Docker and reports
 status and logs back.
 
 ```text
@@ -19,7 +19,7 @@ POST /webhooks/github ──> NormalizingGitHubWebhookDeliveryHandler ──> Re
 ```
 
 The Control Plane decides which pipeline runs, where each step runs, and when
-the next step starts. The Runner executes only the Job it is given.
+each step starts. The Runner executes only the Job it is given.
 
 The code lives in `io.zeroyaml.controlplane.orchestration`. The GitHub listing
 lives in `io.zeroyaml.controlplane.github.repository`.
@@ -47,8 +47,9 @@ The push is then processed on the orchestrator's worker thread:
    recording one Job per step. HTTP and HTTPS source URLs must have a host.
    If validation rejects the plan, the worker logs a warning with the delivery
    ID, repository, revision, and field, then ends processing of that push. A
-   redelivered valid push records nothing new.
-5. `PipelineProgression` dispatches the first step that is ready after Job
+   redelivered valid push records nothing new, because Job creation is
+   idempotent.
+5. `PipelineProgression` dispatches every step that is ready after Job
    creation succeeds.
 
 ## Repository listing
@@ -94,20 +95,41 @@ can point the template at a directory the Runner serves. For example,
 
 ## Step progression
 
-`PipelineProgression` reconciles a pipeline against its recorded Jobs instead
-of remembering what it did. It walks the steps in order:
+`PipelineProgression` reconciles a pipeline against its recorded Jobs and
+dependencies instead of remembering what it did. It reads every step's status
+and dependencies, computes the
+[dependency-aware schedule](./execution-model.md#dependency-aware-scheduling),
+and acts on each decision:
 
-| Recorded step state | Action |
+| Decision | Action |
 | --- | --- |
-| `SUCCEEDED` | Continue with the next step. |
-| `CREATED`, or `QUEUED` without an assignment | Dispatch this step, then stop. |
-| `QUEUED` with an assignment | Stop; the dispatch outcome is still open. |
-| `RUNNING` | Stop; the step is still executing. |
-| `FAILED` or `CANCELLED` | Cancel every later step that has not started. |
+| `Skip` | Record the Job as `SKIPPED` and log the dependencies that did not succeed. |
+| `Withdraw` | Record the queued, unassigned Job as `CANCELLED` and log the dependencies that did not succeed. |
+| `Ready` | Dispatch the step. |
+| `Dispatched` | Nothing; the dispatch outcome is still open. |
+| `Blocked` | Nothing; the completion of a pending dependency runs progression again. |
+| `Running` or `Settled` | Nothing. |
 
-When every step has succeeded, the pipeline is logged as finished. A step is
-therefore dispatched only after the previous step `SUCCEEDED`, and running
-progression twice dispatches nothing twice.
+Skips and withdrawals are recorded first and dispatches follow, both in step
+order. A queued Job without an assignment is decided from its recorded
+dependencies like a created one, including prerequisites backfilled for a V3
+Job that was already queued. Every ready step is dispatched in the
+same call until the Runner is unavailable, so steps that do not depend on each other run in parallel when Runner
+capacity allows. When a dispatch is abandoned, its Job is cancelled and the
+schedule is computed again, so the steps that depend on it are skipped in the
+same call. A Job already attempted in that call is not attempted again. A
+failure to record one step's skip, withdrawal, or dispatch is logged, and the
+other steps are still handled.
+
+A step is therefore dispatched only after every step it depends on
+`SUCCEEDED`, and a failed, cancelled, or skipped step stops only the steps that
+depend on it. For the inferred Maven pipeline, where `test` depends on `build`,
+this is the same order as before #170. When nothing is left to execute, the
+pipeline is logged as finished with the number of succeeded, failed,
+cancelled, and skipped steps. The counts come from the recorded statuses, read
+again after the skips, and nothing is logged while a Job that changed
+concurrently is still open. Running progression twice dispatches nothing
+twice and skips nothing twice.
 
 Progression runs after a push, and after `JobExecutionStatusRecorder` commits a
 terminal status for a Job. The recorder calls `JobCompletionListener` once the
@@ -122,7 +144,10 @@ and the selection is recorded as the Job's assignment. When no Runner is
 available, the Job stays `QUEUED` without an assignment and a warning is
 logged. A bounded scan runs at five-second intervals and retries unassigned
 queued Jobs, including after a Control Plane restart; a redelivered push also
-retries them. Paging and other work can delay a retry beyond one interval.
+retries them. The scan reduces its page to distinct pipeline runs and advances
+each run once, and it sends nothing more after the Runner answers unavailable or
+the outcome of a dispatch is unknown, so such a Runner costs one dispatch
+attempt per scan; Jobs still queued afterwards wait for the next scan. Paging and other work can delay a retry beyond one interval.
 
 GitHub rate-limit responses schedule up to two retries of the push, with at
 least one minute of delay and exponential backoff. Numeric `Retry-After` and
@@ -140,11 +165,11 @@ arrives is accepted. The outcome is then handled as follows:
 | Outcome | Result |
 | --- | --- |
 | Accepted by the assigned Runner process | Job stays `QUEUED` until the running report. |
-| Accepted by any other Runner process | Job and later steps are cancelled. |
-| Rejected as Runner unavailable | Job stays queued without an assignment; a later progression can retry. |
-| Other Runner rejection | Job and later steps are cancelled; the rejection reason is logged. |
-| `INVALID_ARGUMENT` or `FAILED_PRECONDITION` | Job and later steps are cancelled; the Runner can never run this Job. |
-| Any other failure, such as `DEADLINE_EXCEEDED` or `UNAVAILABLE` | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. |
+| Accepted by any other Runner process | Job is cancelled; the steps that depend on it are skipped. |
+| Rejected as Runner unavailable | Further dispatches stop for that call or scan. The Control Plane clears the refused assignment so the Job can retry. If that write fails, the Job stays assigned and the failure is logged. The remaining ready steps are queued for a later scan. |
+| Other Runner rejection | Job is cancelled and the rejection reason is logged; the steps that depend on it are skipped. |
+| `INVALID_ARGUMENT` or `FAILED_PRECONDITION` | Job is cancelled, because the Runner can never run it; the steps that depend on it are skipped. |
+| Any other failure, such as `DEADLINE_EXCEEDED`, `UNAVAILABLE`, or a malformed answer | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. The remaining ready steps are queued without being sent, as above. |
 
 Each cancellation is logged with the Job, pipeline, step, and reason.
 
@@ -186,7 +211,10 @@ pending when the process exits can be lost.
 
 The Runner frees its concurrency slot before it sends the terminal report.
 Without that, dispatching the next step could be refused as busy by the
-execution that just finished. See
+execution that just finished. When several steps are ready at once and the
+Runner has fewer free slots, it refuses the first step beyond them as
+unavailable; that Job and the ready steps after it stay queued without an
+assignment and the five-second retry scan dispatches them as slots free up. See
 [Runner execution sandbox](./runner-execution-sandbox.md).
 
 ## First scenario
@@ -201,7 +229,7 @@ For a repository with a root `pom.xml`, inference (#22) produces two steps:
 The steps run in the Runner's configured Job image. The default `alpine:3.22`
 has no JDK, so set `ZEROYAML_RUNNER_JOB_IMAGE` to a pinned image that provides
 one. A command that exits non-zero fails its Job with `NON_ZERO_EXIT` and the
-exit code, and the `test` step is cancelled.
+exit code, and the `test` step, which depends on `build`, is skipped.
 
 `PipelineOrchestratorTest` covers this scenario in-process. It replaces only the
 repository provider, the Runner selector, and the Runner transport. The run
@@ -213,7 +241,15 @@ against a real Runner and Docker is the automated test of #31.
   pushes and completions. A redelivered push resumes a pipeline whose step
   waited for a Runner or whose completion was lost.
 - A Job whose `RunJob` outcome is unknown stays `QUEUED` and assigned.
-  Recovering it is Phase 5 work (#210).
+  Recovering it is Phase 5 work (#210). While an unreachable Runner is still
+  considered healthy, each push, completion, or retry scan can leave one more
+  Job in this state.
+- The retry scan finds only Jobs that are `QUEUED` without an assignment. A step
+  that became ready, or that should be skipped, stays `CREATED` when the Control
+  Plane stops before it handles the completion, until a redelivered push or
+  another completion of the run. The same holds for a step whose Job store
+  update failed before it was queued. Reconciling runs at startup is Phase 5
+  work (#209).
 - Dispatch reaches one configured Runner endpoint. With several registered
   Runners, a selection that does not match the endpoint's process cancels the
   Job instead of routing it.
@@ -221,5 +257,7 @@ against a real Runner and Docker is the automated test of #31.
 - `ReportJobStatus` is still unauthenticated. A sender that knows a dispatched
   Job's `runner_id` and `instance_id` can report status for it. Transport
   authentication is Phase 6 work.
-- Steps run strictly one after another. Parallel steps, retries, and
-  superseding an earlier push are later-phase work.
+- Independent steps are dispatched together, but there is one configured
+  Runner endpoint, so parallelism is bounded by that Runner's concurrency.
+  Retries, timeouts, and superseding an earlier push are later work (#171 and
+  later phases).

@@ -28,6 +28,7 @@ class InMemoryJobStore implements JobStore {
 
 	private final ConcurrentHashMap<JobId, Job> jobsById = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<JobId, PipelineJobReference> pipelineJobs = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<JobId, List<JobId>> dependencies = new ConcurrentHashMap<>();
 
 	@Override
 	public Job recordIfAbsent(Job job) {
@@ -41,6 +42,11 @@ class InMemoryJobStore implements JobStore {
 	public Job recordIfAbsent(PipelineJob pipelineJob) {
 		Objects.requireNonNull(pipelineJob, "pipelineJob must not be null");
 		var recorded = recordIfAbsent(pipelineJob.job());
+		// The reference makes the step visible to readers, so its dependencies are stored first.
+		var existingDependencies = dependencies.putIfAbsent(recorded.id(), pipelineJob.dependsOn());
+		if (existingDependencies != null && !existingDependencies.equals(pipelineJob.dependsOn())) {
+			throw new IllegalStateException("Job " + recorded.id().value() + " already has other dependencies");
+		}
 		pipelineJobs.put(recorded.id(), new PipelineJobReference(
 				pipelineJob.pipelineId(), pipelineJob.position(), pipelineJob.stepName(), recorded.id()));
 		return recorded;
@@ -57,7 +63,11 @@ class InMemoryJobStore implements JobStore {
 	@Override
 	public List<PipelineStepStatus> findPipelineStepStatuses(PipelineId pipelineId, RepositoryReference source) {
 		return findByPipeline(pipelineId, source).stream()
-				.map(reference -> new PipelineStepStatus(reference, jobsById.get(reference.jobId()).status())).toList();
+				.map(reference -> {
+					var job = jobsById.get(reference.jobId());
+					return new PipelineStepStatus(reference, job.status(), dependencies.get(reference.jobId()),
+							job.runnerAssignment().isPresent());
+				}).toList();
 	}
 
 	@Override

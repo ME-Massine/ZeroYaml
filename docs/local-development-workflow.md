@@ -297,10 +297,11 @@ for a secret.
 Expected during startup:
 
 - Flyway applies `V1__create_repository_connection.sql`,
-  `V2__create_pipeline_run_and_job.sql`, and
-  `V3__allow_job_assignment_before_start.sql` before the service accepts
-  traffic, and logs `Successfully applied 3 migrations to schema "public", now
-  at version v3` on a fresh database. Later starts log `Schema "public" is up
+  `V2__create_pipeline_run_and_job.sql`,
+  `V3__allow_job_assignment_before_start.sql`, and
+  `V4__add_step_dependencies_and_skipped_jobs.sql` before the service accepts
+  traffic, and logs `Successfully applied 4 migrations to schema "public", now
+  at version v4` on a fresh database. Later starts log `Schema "public" is up
   to date. No migration necessary.`;
 - the HTTP port is bound on `8080`, the Spring Boot default, because
   `application.properties` sets no `server.port`. When another process already
@@ -586,7 +587,7 @@ INFO  i.z.c.e.JobExecutionStatusRecorder       : Job <build-job> reported SUCCEE
 INFO  i.z.c.orchestration.PipelineProgression  : Dispatched job <test-job> (pipeline <pipeline> step 2 'test') to runner local-runner instance <instance>
 INFO  i.z.c.e.JobExecutionStatusRecorder       : Job <test-job> reported RUNNING by runner local-runner instance <instance>: Job <test-job> is running
 INFO  i.z.c.e.JobExecutionStatusRecorder       : Job <test-job> reported SUCCEEDED by runner local-runner instance <instance>: Job <test-job> reached SUCCEEDED
-INFO  i.z.c.orchestration.PipelineProgression  : Pipeline <pipeline> finished: all 2 steps succeeded
+INFO  i.z.c.orchestration.PipelineProgression  : Pipeline <pipeline> finished: 2 steps, 2 succeeded, 0 failed, 0 cancelled, 0 skipped
 ```
 
 The controller logs `Accepted` only after the delivery handler has queued the
@@ -724,8 +725,9 @@ shows the new commit's rows:
 Adding `failure_message` to the query shows `job command exited with code 7`.
 The rows of the passing commit are unchanged, because the new commit is a new
 pipeline. The Control Plane logs `Job <test-job> reported FAILED by runner
-local-runner instance <instance>: Job <test-job> reached FAILED` and no
-`finished` line. The Runner logs the failure at `WARN` with the message, and
+local-runner instance <instance>: Job <test-job> reached FAILED` and then
+`Pipeline <pipeline> finished: 2 steps, 1 succeeded, 1 failed, 0 cancelled, 0
+skipped`. The Runner logs the failure at `WARN` with the message, and
 the terminal report is acknowledged with the failure reason:
 
 ```text
@@ -734,8 +736,9 @@ level=INFO msg="job status report acknowledged" job_id=<test-job> reported_state
 ```
 
 Had `build` failed instead, `test` would never be dispatched: it would move
-from `CREATED` to `CANCELLED`, logged as `Job <test-job> (pipeline <pipeline>
-step 2 'test') is cancelled because step 1 'build' did not succeed`.
+from `CREATED` to `SKIPPED`, logged as `Job <test-job> (pipeline <pipeline>
+step 2 'test') is skipped because its dependencies ['build' (job <build-job>)]
+did not succeed`.
 
 ### 7.4 Repeated and ignored pushes
 
@@ -745,7 +748,7 @@ in the `job` table.
 
 | Change | Expected |
 | --- | --- |
-| Run only the `curl` command of [Section 7.1](#71-signed-local-delivery) again, which resends the same bytes, digest, and delivery identifier | The log repeats the creation and mapping lines, in this order: `Pipeline <pipeline>: all 2 Jobs were already recorded`, then `maps to pipeline <pipeline> with 2 steps`, and for a passing commit `finished: all 2 steps succeeded`. The `recorded 2 of 2 Jobs` line does not appear, no row is added, and nothing is dispatched. Job creation is idempotent and progression finds every step already terminal |
+| Run only the `curl` command of [Section 7.1](#71-signed-local-delivery) again, which resends the same bytes, digest, and delivery identifier | The log repeats the creation and mapping lines, in this order: `Pipeline <pipeline>: all 2 Jobs were already recorded`, then `maps to pipeline <pipeline> with 2 steps`, and the `finished` line with the recorded counts, for a passing commit `finished: 2 steps, 2 succeeded, 0 failed, 0 cancelled, 0 skipped`. The `recorded 2 of 2 Jobs` line does not appear, no row is added, and nothing is dispatched. Job creation is idempotent and progression finds every step already terminal |
 | `after` set to a commit that has no file in the fixture directory, signed again | `WARN ... No pipeline for push delivery <delivery> of local/demo at <commit>: GitHub API found no readable tree for the pushed commit of local/demo (status 404)`; no row |
 | Connection set to `SUSPENDED`: `UPDATE repository_connection SET status = 'SUSPENDED', status_changed_at = now() WHERE owner = 'local' AND name = 'demo';` | `INFO ... Push delivery <delivery> for local/demo is ignored: the connection is SUSPENDED`; no row. Set `status = 'ACTIVE'` the same way to resume |
 | No connection row for the repository | `INFO ... Push delivery <delivery> for local/demo is ignored: the repository is not connected`; no row |
@@ -1059,12 +1062,13 @@ mirrored to the Runner as `JobLifecycleState`):
 | `RUNNING` | The Runner reported `JOB_EXECUTION_RUNNING` | An accepted `RunJob`, then a running report | While a step executes ([Section 7.2](#72-follow-the-pipeline-state)); a report for an unrecorded Job is refused as `unknown_job` instead ([Section 8.1](#81-dispatch-an-unrecorded-job)) |
 | `SUCCEEDED` | The command exited `0` | Terminal report `JOB_EXECUTION_SUCCEEDED` | Both steps of the passing fixture ([Section 7.2](#72-follow-the-pipeline-state)) |
 | `FAILED` | Non-zero exit, timeout, cancellation, or execution error | Terminal report `JOB_EXECUTION_FAILED` with a failure reason | `test` of the failing fixture, `NON_ZERO_EXIT` with exit code `7` ([Section 7.3](#73-failure-path)) |
-| `CANCELLED` | The Control Plane stopped the Job | A Control Plane decision: a later step after a failed or cancelled step, or a dispatch the Runner refused for good. A Runner reports a cancelled execution as `FAILED` with reason `cancelled` and never reports `CANCELLED` | Only when `build` fails, or when a dispatch is refused, for example with `FAILED_PRECONDITION` ([Troubleshooting](#pipeline-orchestration)) |
+| `CANCELLED` | The Control Plane stopped the Job | A Control Plane decision after a permanent dispatch refusal or when a queued, unassigned Job has an unsuccessful prerequisite. A Runner reports a cancelled execution as `FAILED` with reason `cancelled` | When a dispatch is refused, for example with `FAILED_PRECONDITION` ([Troubleshooting](#pipeline-orchestration)) |
+| `SKIPPED` | The Job never ran, because a step it depends on ended without success | A Control Plane decision on a `CREATED` Job; a Runner never reports it | `test` when `build` fails or is cancelled ([Section 7.3](#73-failure-path)) |
 
 A pipeline has no status column of its own. It has succeeded when every step
-is `SUCCEEDED`, and it has failed when one step is `FAILED` or `CANCELLED`;
-the Control Plane logs `Pipeline <pipeline> finished: all <n> steps succeeded`
-only for the first case.
+is `SUCCEEDED`, and it has failed when one step is `FAILED`, `CANCELLED`, or
+`SKIPPED`; the Control Plane logs `Pipeline <pipeline> finished: <n> steps, ...`
+with the number of steps in each terminal state in both cases.
 
 A report is applied only when it advances the Job. A duplicate, late, or
 contradicting report is answered `duplicate`, `unknown_job`, or `conflict` and
@@ -1106,7 +1110,7 @@ derivation itself is covered by the Control Plane `registration` tests
 | Check | Command | Expected |
 | --- | --- | --- |
 | Schema applied | `docker exec -i zeroyaml-postgres psql -U zeroyaml -d zeroyaml -c "\dt"` | `repository_connection`, `pipeline_run`, `job`, and Flyway's `flyway_schema_history` |
-| Migration recorded | `... -c "SELECT version, description, success FROM flyway_schema_history;"` | `1`, `2`, and `3`, each with `success = t` |
+| Migration recorded | `... -c "SELECT version, description, success FROM flyway_schema_history;"` | `1`, `2`, `3`, and `4`, each with `success = t` |
 | Connection row | `... -c "SELECT provider, owner, name, status FROM repository_connection;"` | The row from [Section 6](#6-connect-a-repository) |
 | Connection and Jobs survive a database restart | `docker compose -f ./infra/compose.yaml down`, then `up -d postgres`, then repeat the row check and count the `job` rows | The rows are still present, because `down` without `-v` removes the container and keeps the `postgres-data` volume |
 | Recorded Job state survives a Control Plane restart | `... -c "SELECT id, status, started_at, completed_at FROM job;"` before and after restarting the Control Plane | The rows from [Section 7](#7-trigger-the-supported-push-scenario), and from [Section 8.2](#82-record-the-job-first-and-follow-its-state) if it ran, are unchanged |

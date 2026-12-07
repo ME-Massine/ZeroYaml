@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.net.URI;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -151,11 +152,56 @@ class PipelineJobTranslatorTest {
 	}
 
 	@Test
+	void changingOnlyThePrerequisitesChangesTheDependentJobIdentity() {
+		var build = step("build", "make");
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("make", "test"), "."), List.of("build"));
+		var independent = new PipelineStep("test", test.execution());
+
+		var jobs = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)), CREATED_AT);
+		var withoutDependencies = translator.translate(
+				new Pipeline(PIPELINE_ID, SOURCE, List.of(build, independent)), CREATED_AT);
+
+		assertEquals(List.of(), jobs.get(0).dependsOn());
+		// A dependency names the Job this plan created for the step, not the step name.
+		assertEquals(List.of(jobs.get(0).job().id()), jobs.get(1).dependsOn());
+		assertEquals(withoutDependencies.get(0).job().id(), jobs.get(0).job().id());
+		assertNotEquals(withoutDependencies.get(1).job().id(), jobs.get(1).job().id());
+	}
+
+	@Test
+	void aRevisedPlanResolvesDependenciesToItsOwnJobs() {
+		var build = step("build", "make");
+		var test = new PipelineStep("test", new ExecutionDefinition(List.of("make", "test"), "."), List.of("build"));
+		var replacementBuild = step("build", "make", "all");
+
+		var first = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(build, test)), CREATED_AT);
+		var revised = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(replacementBuild, test)), CREATED_AT);
+
+		assertNotEquals(first.get(1).job().id(), revised.get(1).job().id());
+		assertEquals(List.of(revised.get(0).job().id()), revised.get(1).dependsOn());
+		assertNotEquals(first.get(1).dependsOn(), revised.get(1).dependsOn());
+	}
+
+	@Test
+	void pipelineJobCopiesItsDependencies() {
+		var job = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(step("build", "make"))), CREATED_AT)
+				.get(0).job();
+		var lint = new JobId(UUID.fromString("7d3c5a1e-0000-4000-8000-0000000000a1"));
+		var dependencies = new ArrayList<>(List.of(lint));
+
+		var pipelineJob = new PipelineJob(PIPELINE_ID, 2, "build", job, dependencies);
+		dependencies.add(new JobId(UUID.fromString("7d3c5a1e-0000-4000-8000-0000000000a2")));
+
+		assertEquals(List.of(lint), pipelineJob.dependsOn());
+		assertThrows(NullPointerException.class, () -> new PipelineJob(PIPELINE_ID, 1, "build", job, null));
+	}
+
+	@Test
 	void pipelineJobRejectsPositionBelowOne() {
 		var job = translator.translate(new Pipeline(PIPELINE_ID, SOURCE, List.of(step("build", "make"))), CREATED_AT)
 				.get(0).job();
 
-		assertThrows(IllegalArgumentException.class, () -> new PipelineJob(PIPELINE_ID, 0, "build", job));
+		assertThrows(IllegalArgumentException.class, () -> new PipelineJob(PIPELINE_ID, 0, "build", job, List.of()));
 	}
 
 	private static List<JobId> jobIds(List<PipelineJob> jobs) {

@@ -34,8 +34,8 @@ import io.zeroyaml.controlplane.execution.PipelineJobCreationService;
 
 /**
  * Joins a verified push to pipeline execution: connected repository, root file
- * listing, inference, Job creation, and dispatch of the first step. A committed
- * terminal Job status dispatches the next step.
+ * listing, inference, Job creation, and dispatch of every ready step. A committed
+ * terminal Job status dispatches the steps it made ready.
  *
  * <p>All of that work runs on one worker thread with a bounded queue. The
  * webhook answers without waiting for GitHub or the Runner, a status report
@@ -123,7 +123,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 			worker.execute(() -> runLogged("completion of job " + jobId.value(), () -> progression.advanceAfter(jobId)));
 		}
 		catch (RejectedExecutionException ex) {
-			log.error("The next step after job {} was not dispatched because pipeline work is {}; "
+			log.error("The steps after job {} were not scheduled because pipeline work is {}; "
 					+ "redeliver the push to resume the pipeline", jobId.value(),
 					worker.isShutdown() ? "shutting down" : "at capacity");
 		}
