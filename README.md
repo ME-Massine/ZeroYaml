@@ -86,6 +86,13 @@ containers with bounded `local` logging so Engine log following remains readable
 and bounded. Disabled delivery preserves the daemon log driver and starts no
 log follower.
 
+## Pipeline runs
+
+The Control Plane records terminal outcomes and uses bounded dispatch retries.
+An operator can inspect or cancel a run over HTTPS after configuring credentials.
+See [Pipeline orchestration](./docs/architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries)
+for API setup, deadlines, retry limits, and failure codes.
+
 ## Repository structure
 
 ```text

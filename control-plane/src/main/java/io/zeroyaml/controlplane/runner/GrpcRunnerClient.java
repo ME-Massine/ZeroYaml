@@ -1,6 +1,15 @@
 package io.zeroyaml.controlplane.runner;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.Timestamp;
+import io.zeroyaml.contracts.runner.v1.CancelJobRequest;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -28,9 +37,14 @@ public class GrpcRunnerClient implements RunnerClient {
 	private final RunnerServiceGrpc.RunnerServiceBlockingStub runnerService;
 	private final Duration pingDeadline;
 	private final Duration dispatchDeadline;
+	private final byte[] cancellationKey;
 
 	public GrpcRunnerClient(ManagedChannel channel, Duration pingDeadline, Duration dispatchDeadline) {
-		this(RunnerServiceGrpc.newBlockingStub(channel), pingDeadline, dispatchDeadline);
+		this(RunnerServiceGrpc.newBlockingStub(channel), pingDeadline, dispatchDeadline, "");
+	}
+
+	GrpcRunnerClient(ManagedChannel channel, Duration pingDeadline, Duration dispatchDeadline, String key) {
+		this(RunnerServiceGrpc.newBlockingStub(channel), pingDeadline, dispatchDeadline, key);
 	}
 
 	GrpcRunnerClient(
@@ -38,6 +52,15 @@ public class GrpcRunnerClient implements RunnerClient {
 			Duration pingDeadline,
 			Duration dispatchDeadline
 	) {
+		this(runnerService, pingDeadline, dispatchDeadline, "");
+	}
+
+	private GrpcRunnerClient(RunnerServiceGrpc.RunnerServiceBlockingStub runnerService,
+			Duration pingDeadline, Duration dispatchDeadline, String key) {
+		this.cancellationKey = key.getBytes(StandardCharsets.UTF_8);
+		if (cancellationKey.length != 0 && cancellationKey.length < 32) {
+			throw new IllegalArgumentException("ZEROYAML_JOB_CANCELLATION_KEY must contain at least 32 bytes");
+		}
 		this.runnerService = Objects.requireNonNull(runnerService, "runnerService must not be null");
 		this.pingDeadline = requirePositive(pingDeadline, "pingDeadline");
 		this.dispatchDeadline = requirePositive(dispatchDeadline, "dispatchDeadline");
@@ -79,8 +102,13 @@ public class GrpcRunnerClient implements RunnerClient {
 
 	@Override
 	public JobDispatchResult dispatchJob(Job job) {
+		return dispatchJob(job, null);
+	}
+
+	@Override
+	public JobDispatchResult dispatchJob(Job job, Instant deadline) {
 		Objects.requireNonNull(job, "job must not be null");
-		var request = toRunJobRequest(job);
+		var request = toRunJobRequest(job, deadline);
 		try {
 			var response = runnerService
 					.withDeadlineAfter(dispatchDeadline.toNanos(), TimeUnit.NANOSECONDS)
@@ -98,12 +126,38 @@ public class GrpcRunnerClient implements RunnerClient {
 		}
 	}
 
-	private static RunJobRequest toRunJobRequest(Job job) {
+	@Override
+	public boolean cancelJob(JobId job, RunnerAssignment runner) {
+		if (cancellationKey.length == 0) {
+			throw new UnsupportedOperationException("ZEROYAML_JOB_CANCELLATION_KEY is unset");
+		}
+		var jobId = job.value().toString();
+		var request = CancelJobRequest.newBuilder().setJobId(jobId).setRunnerId(runner.runnerId())
+				.setInstanceId(runner.instanceId()).setAuthentication(signCancellation(jobId, runner)).build();
+		try {
+			return runnerService.withDeadlineAfter(dispatchDeadline.toNanos(), TimeUnit.NANOSECONDS)
+					.cancelJob(request).getActive();
+		} catch (StatusRuntimeException exception) {
+			var code = exception.getStatus().getCode();
+			throw new RunnerClientException(code, "Runner CancelJob failed with status " + code, exception);
+		}
+	}
+
+	private ByteString signCancellation(String jobId, RunnerAssignment runner) {
+		try {
+			var mac = Mac.getInstance("HmacSHA256");
+			mac.init(new SecretKeySpec(cancellationKey, "HmacSHA256"));
+			var message = String.join("\0", "zeroyaml.cancel-job.v1", jobId, runner.runnerId(), runner.instanceId());
+			return ByteString.copyFrom(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+		} catch (GeneralSecurityException exception) {
+			throw new IllegalStateException("Could not authenticate Runner cancellation", exception);
+		}
+	}
+
+	private static RunJobRequest toRunJobRequest(Job job, Instant deadline) {
 		var repository = job.repository();
 		var execution = job.execution();
-		return RunJobRequest.newBuilder()
-				.setProtocolVersion(RunnerProtocolVersion.CURRENT)
-				.setJob(JobSpecification.newBuilder()
+		var spec = JobSpecification.newBuilder()
 						.setJobId(job.id().value().toString())
 						.setRepository(JobRepository.newBuilder()
 								.setLocation(repository.location().toString())
@@ -112,9 +166,12 @@ public class GrpcRunnerClient implements RunnerClient {
 						.setExecution(JobExecution.newBuilder()
 								.addAllCommand(execution.command())
 								.setWorkingDirectory(execution.workingDirectory())
-								.build())
-						.build())
-				.build();
+								.build());
+		if (deadline != null) {
+			spec.setDeadline(Timestamp.newBuilder().setSeconds(deadline.getEpochSecond()).setNanos(deadline.getNano()));
+			spec.setExpectedInstanceId(job.runnerAssignment().orElseThrow().instanceId());
+		}
+		return RunJobRequest.newBuilder().setProtocolVersion(RunnerProtocolVersion.CURRENT).setJob(spec).build();
 	}
 
 	private static JobDispatchResult toDispatchResult(JobId jobId, RunJobResponse response) {

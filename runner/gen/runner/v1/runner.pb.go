@@ -1073,11 +1073,15 @@ type JobSpecification struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Control Plane identity of the Job. It is stable for the lifetime of the Job
 	// and lets both services correlate dispatch, execution, and audit records.
-	JobId         string         `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	Repository    *JobRepository `protobuf:"bytes,2,opt,name=repository,proto3" json:"repository,omitempty"`
-	Execution     *JobExecution  `protobuf:"bytes,3,opt,name=execution,proto3" json:"execution,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	JobId      string         `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	Repository *JobRepository `protobuf:"bytes,2,opt,name=repository,proto3" json:"repository,omitempty"`
+	Execution  *JobExecution  `protobuf:"bytes,3,opt,name=execution,proto3" json:"execution,omitempty"`
+	// Absolute upper bound on execution, including checkout. Older callers may omit it.
+	Deadline *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=deadline,proto3" json:"deadline,omitempty"`
+	// When set, only the selected Runner process may accept this Job.
+	ExpectedInstanceId string `protobuf:"bytes,5,opt,name=expected_instance_id,json=expectedInstanceId,proto3" json:"expected_instance_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *JobSpecification) Reset() {
@@ -1131,6 +1135,134 @@ func (x *JobSpecification) GetExecution() *JobExecution {
 	return nil
 }
 
+func (x *JobSpecification) GetDeadline() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Deadline
+	}
+	return nil
+}
+
+func (x *JobSpecification) GetExpectedInstanceId() string {
+	if x != nil {
+		return x.ExpectedInstanceId
+	}
+	return ""
+}
+
+type CancelJobRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	JobId      string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	RunnerId   string                 `protobuf:"bytes,2,opt,name=runner_id,json=runnerId,proto3" json:"runner_id,omitempty"`
+	InstanceId string                 `protobuf:"bytes,3,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	// HMAC-SHA256 over the versioned cancellation purpose and these three identifiers.
+	Authentication []byte `protobuf:"bytes,4,opt,name=authentication,proto3" json:"authentication,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *CancelJobRequest) Reset() {
+	*x = CancelJobRequest{}
+	mi := &file_runner_v1_runner_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelJobRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelJobRequest) ProtoMessage() {}
+
+func (x *CancelJobRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_runner_v1_runner_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelJobRequest.ProtoReflect.Descriptor instead.
+func (*CancelJobRequest) Descriptor() ([]byte, []int) {
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *CancelJobRequest) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *CancelJobRequest) GetRunnerId() string {
+	if x != nil {
+		return x.RunnerId
+	}
+	return ""
+}
+
+func (x *CancelJobRequest) GetInstanceId() string {
+	if x != nil {
+		return x.InstanceId
+	}
+	return ""
+}
+
+func (x *CancelJobRequest) GetAuthentication() []byte {
+	if x != nil {
+		return x.Authentication
+	}
+	return nil
+}
+
+type CancelJobResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// True while the addressed Job is still registered for execution or cleanup.
+	Active        bool `protobuf:"varint,1,opt,name=active,proto3" json:"active,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelJobResponse) Reset() {
+	*x = CancelJobResponse{}
+	mi := &file_runner_v1_runner_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelJobResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelJobResponse) ProtoMessage() {}
+
+func (x *CancelJobResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_runner_v1_runner_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelJobResponse.ProtoReflect.Descriptor instead.
+func (*CancelJobResponse) Descriptor() ([]byte, []int) {
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *CancelJobResponse) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
 // JobRepository is provider-neutral source context. The Runner resolves it by
 // the URI scheme and never infers a hosting provider from the Job identity.
 type JobRepository struct {
@@ -1146,7 +1278,7 @@ type JobRepository struct {
 
 func (x *JobRepository) Reset() {
 	*x = JobRepository{}
-	mi := &file_runner_v1_runner_proto_msgTypes[9]
+	mi := &file_runner_v1_runner_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1158,7 +1290,7 @@ func (x *JobRepository) String() string {
 func (*JobRepository) ProtoMessage() {}
 
 func (x *JobRepository) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[9]
+	mi := &file_runner_v1_runner_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1171,7 +1303,7 @@ func (x *JobRepository) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobRepository.ProtoReflect.Descriptor instead.
 func (*JobRepository) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{9}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *JobRepository) GetLocation() string {
@@ -1203,7 +1335,7 @@ type JobExecution struct {
 
 func (x *JobExecution) Reset() {
 	*x = JobExecution{}
-	mi := &file_runner_v1_runner_proto_msgTypes[10]
+	mi := &file_runner_v1_runner_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1215,7 +1347,7 @@ func (x *JobExecution) String() string {
 func (*JobExecution) ProtoMessage() {}
 
 func (x *JobExecution) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[10]
+	mi := &file_runner_v1_runner_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1228,7 +1360,7 @@ func (x *JobExecution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobExecution.ProtoReflect.Descriptor instead.
 func (*JobExecution) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{10}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *JobExecution) GetCommand() []string {
@@ -1267,7 +1399,7 @@ type RunJobResponse struct {
 
 func (x *RunJobResponse) Reset() {
 	*x = RunJobResponse{}
-	mi := &file_runner_v1_runner_proto_msgTypes[11]
+	mi := &file_runner_v1_runner_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1279,7 +1411,7 @@ func (x *RunJobResponse) String() string {
 func (*RunJobResponse) ProtoMessage() {}
 
 func (x *RunJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[11]
+	mi := &file_runner_v1_runner_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1292,7 +1424,7 @@ func (x *RunJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunJobResponse.ProtoReflect.Descriptor instead.
 func (*RunJobResponse) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{11}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RunJobResponse) GetJobId() string {
@@ -1368,7 +1500,7 @@ type ReportJobStatusRequest struct {
 
 func (x *ReportJobStatusRequest) Reset() {
 	*x = ReportJobStatusRequest{}
-	mi := &file_runner_v1_runner_proto_msgTypes[12]
+	mi := &file_runner_v1_runner_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1380,7 +1512,7 @@ func (x *ReportJobStatusRequest) String() string {
 func (*ReportJobStatusRequest) ProtoMessage() {}
 
 func (x *ReportJobStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[12]
+	mi := &file_runner_v1_runner_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1393,7 +1525,7 @@ func (x *ReportJobStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportJobStatusRequest.ProtoReflect.Descriptor instead.
 func (*ReportJobStatusRequest) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{12}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ReportJobStatusRequest) GetProtocolVersion() string {
@@ -1470,7 +1602,7 @@ type JobExecutionResult struct {
 
 func (x *JobExecutionResult) Reset() {
 	*x = JobExecutionResult{}
-	mi := &file_runner_v1_runner_proto_msgTypes[13]
+	mi := &file_runner_v1_runner_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1482,7 +1614,7 @@ func (x *JobExecutionResult) String() string {
 func (*JobExecutionResult) ProtoMessage() {}
 
 func (x *JobExecutionResult) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[13]
+	mi := &file_runner_v1_runner_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1495,7 +1627,7 @@ func (x *JobExecutionResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JobExecutionResult.ProtoReflect.Descriptor instead.
 func (*JobExecutionResult) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{13}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *JobExecutionResult) GetExitCode() int32 {
@@ -1539,7 +1671,7 @@ type ReportJobStatusResponse struct {
 
 func (x *ReportJobStatusResponse) Reset() {
 	*x = ReportJobStatusResponse{}
-	mi := &file_runner_v1_runner_proto_msgTypes[14]
+	mi := &file_runner_v1_runner_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1551,7 +1683,7 @@ func (x *ReportJobStatusResponse) String() string {
 func (*ReportJobStatusResponse) ProtoMessage() {}
 
 func (x *ReportJobStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[14]
+	mi := &file_runner_v1_runner_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1564,7 +1696,7 @@ func (x *ReportJobStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportJobStatusResponse.ProtoReflect.Descriptor instead.
 func (*ReportJobStatusResponse) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{14}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ReportJobStatusResponse) GetJobId() string {
@@ -1604,7 +1736,7 @@ type PingRequest struct {
 
 func (x *PingRequest) Reset() {
 	*x = PingRequest{}
-	mi := &file_runner_v1_runner_proto_msgTypes[15]
+	mi := &file_runner_v1_runner_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1616,7 +1748,7 @@ func (x *PingRequest) String() string {
 func (*PingRequest) ProtoMessage() {}
 
 func (x *PingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[15]
+	mi := &file_runner_v1_runner_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1629,7 +1761,7 @@ func (x *PingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingRequest.ProtoReflect.Descriptor instead.
 func (*PingRequest) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{15}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *PingRequest) GetMessage() string {
@@ -1649,7 +1781,7 @@ type PingResponse struct {
 
 func (x *PingResponse) Reset() {
 	*x = PingResponse{}
-	mi := &file_runner_v1_runner_proto_msgTypes[16]
+	mi := &file_runner_v1_runner_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1661,7 +1793,7 @@ func (x *PingResponse) String() string {
 func (*PingResponse) ProtoMessage() {}
 
 func (x *PingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[16]
+	mi := &file_runner_v1_runner_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1674,7 +1806,7 @@ func (x *PingResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingResponse.ProtoReflect.Descriptor instead.
 func (*PingResponse) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{16}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *PingResponse) GetMessage() string {
@@ -1719,7 +1851,7 @@ type AppendJobLogRequest struct {
 
 func (x *AppendJobLogRequest) Reset() {
 	*x = AppendJobLogRequest{}
-	mi := &file_runner_v1_runner_proto_msgTypes[17]
+	mi := &file_runner_v1_runner_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1731,7 +1863,7 @@ func (x *AppendJobLogRequest) String() string {
 func (*AppendJobLogRequest) ProtoMessage() {}
 
 func (x *AppendJobLogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[17]
+	mi := &file_runner_v1_runner_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1744,7 +1876,7 @@ func (x *AppendJobLogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendJobLogRequest.ProtoReflect.Descriptor instead.
 func (*AppendJobLogRequest) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{17}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *AppendJobLogRequest) GetProtocolVersion() string {
@@ -1832,7 +1964,7 @@ type AppendJobLogResponse struct {
 
 func (x *AppendJobLogResponse) Reset() {
 	*x = AppendJobLogResponse{}
-	mi := &file_runner_v1_runner_proto_msgTypes[18]
+	mi := &file_runner_v1_runner_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1844,7 +1976,7 @@ func (x *AppendJobLogResponse) String() string {
 func (*AppendJobLogResponse) ProtoMessage() {}
 
 func (x *AppendJobLogResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_runner_v1_runner_proto_msgTypes[18]
+	mi := &file_runner_v1_runner_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1857,7 +1989,7 @@ func (x *AppendJobLogResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppendJobLogResponse.ProtoReflect.Descriptor instead.
 func (*AppendJobLogResponse) Descriptor() ([]byte, []int) {
-	return file_runner_v1_runner_proto_rawDescGZIP(), []int{18}
+	return file_runner_v1_runner_proto_rawDescGZIP(), []int{20}
 }
 
 var File_runner_v1_runner_proto protoreflect.FileDescriptor
@@ -1900,13 +2032,23 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"r\n" +
 	"\rRunJobRequest\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x126\n" +
-	"\x03job\x18\x02 \x01(\v2$.zeroyaml.runner.v1.JobSpecificationR\x03job\"\xac\x01\n" +
+	"\x03job\x18\x02 \x01(\v2$.zeroyaml.runner.v1.JobSpecificationR\x03job\"\x96\x02\n" +
 	"\x10JobSpecification\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12A\n" +
 	"\n" +
 	"repository\x18\x02 \x01(\v2!.zeroyaml.runner.v1.JobRepositoryR\n" +
 	"repository\x12>\n" +
-	"\texecution\x18\x03 \x01(\v2 .zeroyaml.runner.v1.JobExecutionR\texecution\"G\n" +
+	"\texecution\x18\x03 \x01(\v2 .zeroyaml.runner.v1.JobExecutionR\texecution\x126\n" +
+	"\bdeadline\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x120\n" +
+	"\x14expected_instance_id\x18\x05 \x01(\tR\x12expectedInstanceId\"\x8f\x01\n" +
+	"\x10CancelJobRequest\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1b\n" +
+	"\trunner_id\x18\x02 \x01(\tR\brunnerId\x12\x1f\n" +
+	"\vinstance_id\x18\x03 \x01(\tR\n" +
+	"instanceId\x12&\n" +
+	"\x0eauthentication\x18\x04 \x01(\fR\x0eauthentication\"+\n" +
+	"\x11CancelJobResponse\x12\x16\n" +
+	"\x06active\x18\x01 \x01(\bR\x06active\"G\n" +
 	"\rJobRepository\x12\x1a\n" +
 	"\blocation\x18\x01 \x01(\tR\blocation\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\tR\brevision\"U\n" +
@@ -2020,11 +2162,12 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"\fJobLogStream\x12\x1e\n" +
 	"\x1aJOB_LOG_STREAM_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15JOB_LOG_STREAM_STDOUT\x10\x01\x12\x19\n" +
-	"\x15JOB_LOG_STREAM_STDERR\x10\x022\xfa\x01\n" +
+	"\x15JOB_LOG_STREAM_STDERR\x10\x022\xd4\x02\n" +
 	"\rRunnerService\x12I\n" +
 	"\x04Ping\x12\x1f.zeroyaml.runner.v1.PingRequest\x1a .zeroyaml.runner.v1.PingResponse\x12M\n" +
 	"\aGetInfo\x12\".zeroyaml.runner.v1.GetInfoRequest\x1a\x1e.zeroyaml.runner.v1.RunnerInfo\x12O\n" +
-	"\x06RunJob\x12!.zeroyaml.runner.v1.RunJobRequest\x1a\".zeroyaml.runner.v1.RunJobResponse2\xd8\x01\n" +
+	"\x06RunJob\x12!.zeroyaml.runner.v1.RunJobRequest\x1a\".zeroyaml.runner.v1.RunJobResponse\x12X\n" +
+	"\tCancelJob\x12$.zeroyaml.runner.v1.CancelJobRequest\x1a%.zeroyaml.runner.v1.CancelJobResponse2\xd8\x01\n" +
 	"\x19RunnerRegistrationService\x12a\n" +
 	"\bRegister\x12).zeroyaml.runner.v1.RegisterRunnerRequest\x1a*.zeroyaml.runner.v1.RegisterRunnerResponse\x12X\n" +
 	"\tHeartbeat\x12$.zeroyaml.runner.v1.HeartbeatRequest\x1a%.zeroyaml.runner.v1.HeartbeatResponse2\x87\x01\n" +
@@ -2047,7 +2190,7 @@ func file_runner_v1_runner_proto_rawDescGZIP() []byte {
 }
 
 var file_runner_v1_runner_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_runner_v1_runner_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_runner_v1_runner_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_runner_v1_runner_proto_goTypes = []any{
 	(HeartbeatResult)(0),            // 0: zeroyaml.runner.v1.HeartbeatResult
 	(RunnerStatus)(0),               // 1: zeroyaml.runner.v1.RunnerStatus
@@ -2068,59 +2211,64 @@ var file_runner_v1_runner_proto_goTypes = []any{
 	(*HeartbeatResponse)(nil),       // 16: zeroyaml.runner.v1.HeartbeatResponse
 	(*RunJobRequest)(nil),           // 17: zeroyaml.runner.v1.RunJobRequest
 	(*JobSpecification)(nil),        // 18: zeroyaml.runner.v1.JobSpecification
-	(*JobRepository)(nil),           // 19: zeroyaml.runner.v1.JobRepository
-	(*JobExecution)(nil),            // 20: zeroyaml.runner.v1.JobExecution
-	(*RunJobResponse)(nil),          // 21: zeroyaml.runner.v1.RunJobResponse
-	(*ReportJobStatusRequest)(nil),  // 22: zeroyaml.runner.v1.ReportJobStatusRequest
-	(*JobExecutionResult)(nil),      // 23: zeroyaml.runner.v1.JobExecutionResult
-	(*ReportJobStatusResponse)(nil), // 24: zeroyaml.runner.v1.ReportJobStatusResponse
-	(*PingRequest)(nil),             // 25: zeroyaml.runner.v1.PingRequest
-	(*PingResponse)(nil),            // 26: zeroyaml.runner.v1.PingResponse
-	(*AppendJobLogRequest)(nil),     // 27: zeroyaml.runner.v1.AppendJobLogRequest
-	(*AppendJobLogResponse)(nil),    // 28: zeroyaml.runner.v1.AppendJobLogResponse
-	nil,                             // 29: zeroyaml.runner.v1.RunnerCapabilities.LabelsEntry
-	(*timestamppb.Timestamp)(nil),   // 30: google.protobuf.Timestamp
+	(*CancelJobRequest)(nil),        // 19: zeroyaml.runner.v1.CancelJobRequest
+	(*CancelJobResponse)(nil),       // 20: zeroyaml.runner.v1.CancelJobResponse
+	(*JobRepository)(nil),           // 21: zeroyaml.runner.v1.JobRepository
+	(*JobExecution)(nil),            // 22: zeroyaml.runner.v1.JobExecution
+	(*RunJobResponse)(nil),          // 23: zeroyaml.runner.v1.RunJobResponse
+	(*ReportJobStatusRequest)(nil),  // 24: zeroyaml.runner.v1.ReportJobStatusRequest
+	(*JobExecutionResult)(nil),      // 25: zeroyaml.runner.v1.JobExecutionResult
+	(*ReportJobStatusResponse)(nil), // 26: zeroyaml.runner.v1.ReportJobStatusResponse
+	(*PingRequest)(nil),             // 27: zeroyaml.runner.v1.PingRequest
+	(*PingResponse)(nil),            // 28: zeroyaml.runner.v1.PingResponse
+	(*AppendJobLogRequest)(nil),     // 29: zeroyaml.runner.v1.AppendJobLogRequest
+	(*AppendJobLogResponse)(nil),    // 30: zeroyaml.runner.v1.AppendJobLogResponse
+	nil,                             // 31: zeroyaml.runner.v1.RunnerCapabilities.LabelsEntry
+	(*timestamppb.Timestamp)(nil),   // 32: google.protobuf.Timestamp
 }
 var file_runner_v1_runner_proto_depIdxs = []int32{
 	12, // 0: zeroyaml.runner.v1.RunnerInfo.capabilities:type_name -> zeroyaml.runner.v1.RunnerCapabilities
 	1,  // 1: zeroyaml.runner.v1.RunnerInfo.status:type_name -> zeroyaml.runner.v1.RunnerStatus
-	29, // 2: zeroyaml.runner.v1.RunnerCapabilities.labels:type_name -> zeroyaml.runner.v1.RunnerCapabilities.LabelsEntry
+	31, // 2: zeroyaml.runner.v1.RunnerCapabilities.labels:type_name -> zeroyaml.runner.v1.RunnerCapabilities.LabelsEntry
 	11, // 3: zeroyaml.runner.v1.RegisterRunnerRequest.runner:type_name -> zeroyaml.runner.v1.RunnerInfo
 	2,  // 4: zeroyaml.runner.v1.RegisterRunnerResponse.result:type_name -> zeroyaml.runner.v1.RegistrationResult
 	0,  // 5: zeroyaml.runner.v1.HeartbeatResponse.result:type_name -> zeroyaml.runner.v1.HeartbeatResult
 	18, // 6: zeroyaml.runner.v1.RunJobRequest.job:type_name -> zeroyaml.runner.v1.JobSpecification
-	19, // 7: zeroyaml.runner.v1.JobSpecification.repository:type_name -> zeroyaml.runner.v1.JobRepository
-	20, // 8: zeroyaml.runner.v1.JobSpecification.execution:type_name -> zeroyaml.runner.v1.JobExecution
-	3,  // 9: zeroyaml.runner.v1.RunJobResponse.acceptance:type_name -> zeroyaml.runner.v1.JobAcceptance
-	4,  // 10: zeroyaml.runner.v1.RunJobResponse.rejection_reason:type_name -> zeroyaml.runner.v1.JobRejectionReason
-	5,  // 11: zeroyaml.runner.v1.ReportJobStatusRequest.state:type_name -> zeroyaml.runner.v1.JobExecutionState
-	30, // 12: zeroyaml.runner.v1.ReportJobStatusRequest.started_at:type_name -> google.protobuf.Timestamp
-	30, // 13: zeroyaml.runner.v1.ReportJobStatusRequest.completed_at:type_name -> google.protobuf.Timestamp
-	23, // 14: zeroyaml.runner.v1.ReportJobStatusRequest.result:type_name -> zeroyaml.runner.v1.JobExecutionResult
-	6,  // 15: zeroyaml.runner.v1.JobExecutionResult.failure_reason:type_name -> zeroyaml.runner.v1.JobExecutionFailureReason
-	7,  // 16: zeroyaml.runner.v1.ReportJobStatusResponse.result:type_name -> zeroyaml.runner.v1.JobStatusReportResult
-	8,  // 17: zeroyaml.runner.v1.ReportJobStatusResponse.job_state:type_name -> zeroyaml.runner.v1.JobLifecycleState
-	30, // 18: zeroyaml.runner.v1.AppendJobLogRequest.observed_at:type_name -> google.protobuf.Timestamp
-	9,  // 19: zeroyaml.runner.v1.AppendJobLogRequest.stream:type_name -> zeroyaml.runner.v1.JobLogStream
-	25, // 20: zeroyaml.runner.v1.RunnerService.Ping:input_type -> zeroyaml.runner.v1.PingRequest
-	10, // 21: zeroyaml.runner.v1.RunnerService.GetInfo:input_type -> zeroyaml.runner.v1.GetInfoRequest
-	17, // 22: zeroyaml.runner.v1.RunnerService.RunJob:input_type -> zeroyaml.runner.v1.RunJobRequest
-	13, // 23: zeroyaml.runner.v1.RunnerRegistrationService.Register:input_type -> zeroyaml.runner.v1.RegisterRunnerRequest
-	15, // 24: zeroyaml.runner.v1.RunnerRegistrationService.Heartbeat:input_type -> zeroyaml.runner.v1.HeartbeatRequest
-	22, // 25: zeroyaml.runner.v1.JobExecutionStatusService.ReportJobStatus:input_type -> zeroyaml.runner.v1.ReportJobStatusRequest
-	27, // 26: zeroyaml.runner.v1.JobLogService.AppendJobLog:input_type -> zeroyaml.runner.v1.AppendJobLogRequest
-	26, // 27: zeroyaml.runner.v1.RunnerService.Ping:output_type -> zeroyaml.runner.v1.PingResponse
-	11, // 28: zeroyaml.runner.v1.RunnerService.GetInfo:output_type -> zeroyaml.runner.v1.RunnerInfo
-	21, // 29: zeroyaml.runner.v1.RunnerService.RunJob:output_type -> zeroyaml.runner.v1.RunJobResponse
-	14, // 30: zeroyaml.runner.v1.RunnerRegistrationService.Register:output_type -> zeroyaml.runner.v1.RegisterRunnerResponse
-	16, // 31: zeroyaml.runner.v1.RunnerRegistrationService.Heartbeat:output_type -> zeroyaml.runner.v1.HeartbeatResponse
-	24, // 32: zeroyaml.runner.v1.JobExecutionStatusService.ReportJobStatus:output_type -> zeroyaml.runner.v1.ReportJobStatusResponse
-	28, // 33: zeroyaml.runner.v1.JobLogService.AppendJobLog:output_type -> zeroyaml.runner.v1.AppendJobLogResponse
-	27, // [27:34] is the sub-list for method output_type
-	20, // [20:27] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	21, // 7: zeroyaml.runner.v1.JobSpecification.repository:type_name -> zeroyaml.runner.v1.JobRepository
+	22, // 8: zeroyaml.runner.v1.JobSpecification.execution:type_name -> zeroyaml.runner.v1.JobExecution
+	32, // 9: zeroyaml.runner.v1.JobSpecification.deadline:type_name -> google.protobuf.Timestamp
+	3,  // 10: zeroyaml.runner.v1.RunJobResponse.acceptance:type_name -> zeroyaml.runner.v1.JobAcceptance
+	4,  // 11: zeroyaml.runner.v1.RunJobResponse.rejection_reason:type_name -> zeroyaml.runner.v1.JobRejectionReason
+	5,  // 12: zeroyaml.runner.v1.ReportJobStatusRequest.state:type_name -> zeroyaml.runner.v1.JobExecutionState
+	32, // 13: zeroyaml.runner.v1.ReportJobStatusRequest.started_at:type_name -> google.protobuf.Timestamp
+	32, // 14: zeroyaml.runner.v1.ReportJobStatusRequest.completed_at:type_name -> google.protobuf.Timestamp
+	25, // 15: zeroyaml.runner.v1.ReportJobStatusRequest.result:type_name -> zeroyaml.runner.v1.JobExecutionResult
+	6,  // 16: zeroyaml.runner.v1.JobExecutionResult.failure_reason:type_name -> zeroyaml.runner.v1.JobExecutionFailureReason
+	7,  // 17: zeroyaml.runner.v1.ReportJobStatusResponse.result:type_name -> zeroyaml.runner.v1.JobStatusReportResult
+	8,  // 18: zeroyaml.runner.v1.ReportJobStatusResponse.job_state:type_name -> zeroyaml.runner.v1.JobLifecycleState
+	32, // 19: zeroyaml.runner.v1.AppendJobLogRequest.observed_at:type_name -> google.protobuf.Timestamp
+	9,  // 20: zeroyaml.runner.v1.AppendJobLogRequest.stream:type_name -> zeroyaml.runner.v1.JobLogStream
+	27, // 21: zeroyaml.runner.v1.RunnerService.Ping:input_type -> zeroyaml.runner.v1.PingRequest
+	10, // 22: zeroyaml.runner.v1.RunnerService.GetInfo:input_type -> zeroyaml.runner.v1.GetInfoRequest
+	17, // 23: zeroyaml.runner.v1.RunnerService.RunJob:input_type -> zeroyaml.runner.v1.RunJobRequest
+	19, // 24: zeroyaml.runner.v1.RunnerService.CancelJob:input_type -> zeroyaml.runner.v1.CancelJobRequest
+	13, // 25: zeroyaml.runner.v1.RunnerRegistrationService.Register:input_type -> zeroyaml.runner.v1.RegisterRunnerRequest
+	15, // 26: zeroyaml.runner.v1.RunnerRegistrationService.Heartbeat:input_type -> zeroyaml.runner.v1.HeartbeatRequest
+	24, // 27: zeroyaml.runner.v1.JobExecutionStatusService.ReportJobStatus:input_type -> zeroyaml.runner.v1.ReportJobStatusRequest
+	29, // 28: zeroyaml.runner.v1.JobLogService.AppendJobLog:input_type -> zeroyaml.runner.v1.AppendJobLogRequest
+	28, // 29: zeroyaml.runner.v1.RunnerService.Ping:output_type -> zeroyaml.runner.v1.PingResponse
+	11, // 30: zeroyaml.runner.v1.RunnerService.GetInfo:output_type -> zeroyaml.runner.v1.RunnerInfo
+	23, // 31: zeroyaml.runner.v1.RunnerService.RunJob:output_type -> zeroyaml.runner.v1.RunJobResponse
+	20, // 32: zeroyaml.runner.v1.RunnerService.CancelJob:output_type -> zeroyaml.runner.v1.CancelJobResponse
+	14, // 33: zeroyaml.runner.v1.RunnerRegistrationService.Register:output_type -> zeroyaml.runner.v1.RegisterRunnerResponse
+	16, // 34: zeroyaml.runner.v1.RunnerRegistrationService.Heartbeat:output_type -> zeroyaml.runner.v1.HeartbeatResponse
+	26, // 35: zeroyaml.runner.v1.JobExecutionStatusService.ReportJobStatus:output_type -> zeroyaml.runner.v1.ReportJobStatusResponse
+	30, // 36: zeroyaml.runner.v1.JobLogService.AppendJobLog:output_type -> zeroyaml.runner.v1.AppendJobLogResponse
+	29, // [29:37] is the sub-list for method output_type
+	21, // [21:29] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_runner_v1_runner_proto_init() }
@@ -2128,14 +2276,14 @@ func file_runner_v1_runner_proto_init() {
 	if File_runner_v1_runner_proto != nil {
 		return
 	}
-	file_runner_v1_runner_proto_msgTypes[13].OneofWrappers = []any{}
+	file_runner_v1_runner_proto_msgTypes[15].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_runner_v1_runner_proto_rawDesc), len(file_runner_v1_runner_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   20,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   4,
 		},

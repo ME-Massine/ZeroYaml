@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 )
@@ -253,6 +254,22 @@ func TestRunStopsAndCleansUpAfterTheTimeout(t *testing.T) {
 		t.Errorf("ExitCode = %d, want none for a stopped command", *result.ExitCode)
 	}
 	docker.assertCleanedUp(t, "checkout-id", "job-id")
+}
+
+func TestRunStopsAndCleansUpAfterTheControlPlaneDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker := newFakeDocker()
+		docker.blockOnWait["job-id"] = true
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		result := newTestSandbox(docker).Run(ctx, testSpec())
+
+		if result.Outcome != OutcomeTimedOut {
+			t.Fatalf("Outcome = %s, want %s: %s", result.Outcome, OutcomeTimedOut, result.Message)
+		}
+		docker.assertCleanedUp(t, "checkout-id", "job-id")
+	})
 }
 
 func TestRunStopsAndCleansUpAfterCancellation(t *testing.T) {

@@ -135,17 +135,15 @@ nothing else: no queue time, start time, Runner assignment, or failure.
 
 | From | Allowed targets |
 | --- | --- |
-| `PENDING` | `RUNNING`, `CANCELLED` |
+| `PENDING` | `RUNNING`, `FAILED`, `CANCELLED` |
 | `RUNNING` | `SUCCEEDED`, `FAILED`, `CANCELLED` |
 | `SUCCEEDED`, `FAILED`, `CANCELLED` | none |
 
-A run is `PENDING` until the Job of one of its steps starts, and `RUNNING` from
-then until it ends. `SUCCEEDED` and `FAILED` need a started Job, as in the Job
-lifecycle. A run whose first Job is cancelled before it starts goes from
-`PENDING` to `CANCELLED`. Scheduling (#170) decides when a run has nothing left
-to execute; deriving and recording the run status from its Job outcomes belongs
-to #171, because cancellation decides whether a run that both failed and was
-cancelled ends `FAILED` or `CANCELLED`.
+A run is `PENDING` until a Job starts and `RUNNING` while work remains.
+A pending run can fail when its deadline or dispatch budget is exhausted. The
+Control Plane records the outcome from the stored Job states and stop reason.
+See [Run deadlines, cancellation, and retries](./pipeline-orchestration.md#run-deadlines-cancellation-and-retries)
+for outcome precedence.
 
 ## Terminal outcomes
 

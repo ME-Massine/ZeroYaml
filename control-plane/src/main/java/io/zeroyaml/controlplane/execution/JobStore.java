@@ -4,6 +4,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import io.zeroyaml.controlplane.domain.job.Job;
@@ -46,6 +47,15 @@ public interface JobStore {
 
 	/** Records a Job and its pipeline step, keeping the prerequisites of an existing link. */
 	Job recordIfAbsent(PipelineJob pipelineJob);
+
+	/** Records a plan. The callback receives each newly recorded Job after it is committed. */
+	default void recordPlan(List<PipelineJob> plan, Consumer<PipelineJob> accepted) {
+		for (var step : plan) {
+			if (recordIfAbsent(step) == step.job()) {
+				accepted.accept(step);
+			}
+		}
+	}
 
 	/** Returns Jobs in step order for one pipeline identity and repository revision. */
 	List<PipelineJobReference> findByPipeline(PipelineId pipelineId, RepositoryReference source);

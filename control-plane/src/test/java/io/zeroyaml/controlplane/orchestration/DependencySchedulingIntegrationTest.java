@@ -6,7 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
@@ -34,6 +36,12 @@ import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.pipeline.Pipeline;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineStatus;
+import io.zeroyaml.controlplane.runner.JobDispatchResult;
+import io.zeroyaml.controlplane.runner.JobRejectionReason;
+import io.zeroyaml.controlplane.runner.RunnerClientException;
+
+import io.grpc.Status;
 import io.zeroyaml.controlplane.execution.ExecutionTestSupport;
 import io.zeroyaml.controlplane.execution.JobExecutionFailureReason;
 import io.zeroyaml.controlplane.execution.JobExecutionStatusRecorder;
@@ -67,11 +75,18 @@ class DependencySchedulingIntegrationTest {
 	@Autowired private TransactionTemplate transactions;
 	@Autowired private JsonMapper json;
 
-	private final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+	private Instant currentTime = NOW;
+	private final Clock clock = new Clock() {
+		@Override public ZoneId getZone() { return ZoneOffset.UTC; }
+		@Override public Clock withZone(ZoneId zone) { return Clock.fixed(currentTime, zone); }
+		@Override public Instant instant() { return currentTime; }
+	};
 	private final FixedRunnerSelector selector = new FixedRunnerSelector();
 	private final RecordingRunnerClient runner = new RecordingRunnerClient();
 	private JobStore jobs;
 	private PipelineProgression progression;
+	private PipelineRunLifecycle lifecycle;
+	private PipelineRunStore runs;
 	private JobExecutionStatusRecorder recorder;
 
 	@BeforeEach
@@ -159,9 +174,139 @@ class DependencySchedulingIntegrationTest {
 		assertEquals(JobStatus.SUCCEEDED, status(original.getLast()));
 	}
 
+	@Test
+	void aDurableCancellationReachesActiveWorkAndLeavesSuccessIntact() {
+		var steps = createPipeline(step("setup"), step("build", "setup"), step("package", "build"));
+		progression.advance(PIPELINE, SOURCE);
+		succeed(steps.getFirst());
+		start(steps.get(1));
+		runner.onCancel = job -> true;
+		var runId = runId();
+
+		assertEquals(PipelineRunLifecycle.CancelResult.STOPPING, lifecycle.cancel(runId).orElseThrow());
+		restartControlPlane();
+		progression.retryQueued();
+
+		assertEquals(List.of(steps.get(1)), runner.cancellations);
+		assertEquals(List.of(), dispatchedIds());
+		assertEquals(List.of(JobStatus.SUCCEEDED, JobStatus.RUNNING, JobStatus.CANCELLED),
+				steps.stream().map(this::status).toList());
+		assertEquals(PipelineRunLifecycle.CancelResult.STOPPING, lifecycle.cancel(runId).orElseThrow());
+
+		recorder.record(JobStatusReport.failed(steps.get(1), RUNNER, NOW.plusSeconds(1), NOW.plusSeconds(2),
+				null, JobExecutionFailureReason.CANCELLED, "execution cancelled"));
+		assertEquals(PipelineStatus.CANCELLED, runs.find(runId).orElseThrow().status());
+		assertEquals("USER_CANCELLED", runs.find(runId).orElseThrow().failureCode());
+		assertEquals(PipelineRunLifecycle.CancelResult.FINISHED, lifecycle.cancel(runId).orElseThrow());
+		progression.retryQueued();
+		assertTrue(dispatchedIds().isEmpty());
+	}
+
+	@Test
+	void timesOutAnUndispatchedRunAndPersistsItsReason() {
+		var id = createPipeline(step("build")).getFirst();
+		selector.available = false;
+		progression.advance(PIPELINE, SOURCE);
+		currentTime = NOW.plusSeconds(180);
+		progression.retryQueued();
+
+		assertEquals(JobStatus.CANCELLED, status(id));
+		assertEquals(PipelineStatus.FAILED, runs.find(runId()).orElseThrow().status());
+		assertEquals("RUN_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
+		assertTrue(runner.cancellations.isEmpty());
+	}
+
+	@Test
+	void sendsTheEarlierDeadlineAndSettlesAnUnreachableRunnerAfterCleanupGrace() {
+		currentTime = NOW;
+		var steps = createPipeline(step("build"), step("test", "build"));
+		currentTime = NOW.plusSeconds(170);
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals(List.of(NOW.plusSeconds(180)), runner.deadlines);
+		runner.onCancel = id -> { throw new RunnerClientException(Status.Code.UNAVAILABLE, "offline", null); };
+
+		currentTime = NOW.plusSeconds(180);
+		progression.retryQueued();
+		assertEquals(List.of(steps.getFirst()), runner.cancellations);
+		assertEquals(JobStatus.QUEUED, status(steps.getFirst()));
+		assertEquals(JobStatus.CANCELLED, status(steps.getLast()));
+		currentTime = NOW.plusSeconds(240);
+		progression.retryQueued();
+		assertEquals(JobStatus.CANCELLED, status(steps.getFirst()));
+		assertEquals("RUN_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
+		assertEquals(List.of(steps.getFirst()), dispatchedIds());
+	}
+
+	@Test
+	void boundsRefusalsAcrossRestartWithoutRetryingSuccessfulJobs() {
+		var steps = createPipeline(step("setup"), step("build", "setup"), step("package", "build"));
+		progression.advance(PIPELINE, SOURCE);
+		runner.answer = job -> JobDispatchResult.rejected(job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "busy");
+		succeed(steps.getFirst());
+		assertEquals(1, runs.dispatch(steps.get(1)).attempts());
+
+		restartControlPlane();
+		currentTime = NOW.plusSeconds(4);
+		progression.retryQueued();
+		assertTrue(dispatchedIds().isEmpty());
+		currentTime = NOW.plusSeconds(5);
+		progression.retryQueued();
+		progression.retryQueued();
+
+		assertEquals(List.of(steps.get(1)), dispatchedIds());
+		assertEquals(2, runs.dispatch(steps.get(1)).attempts());
+		assertEquals(JobStatus.SUCCEEDED, status(steps.getFirst()));
+		assertEquals(JobStatus.CANCELLED, status(steps.get(1)));
+		assertEquals(JobStatus.SKIPPED, status(steps.getLast()));
+		assertEquals(PipelineStatus.FAILED, runs.find(runId()).orElseThrow().status());
+		assertEquals("DISPATCH_RETRIES_EXHAUSTED", runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	@Test
+	void preservesAReportedJobTimeoutAndSkipsTheDependentJob() {
+		var steps = createPipeline(step("build"), step("test", "build"));
+		progression.advance(PIPELINE, SOURCE);
+		start(steps.getFirst());
+		currentTime = NOW.plusSeconds(30);
+		var outcome = recorder.record(JobStatusReport.failed(steps.getFirst(), RUNNER,
+				NOW.plusSeconds(1), currentTime, null, JobExecutionFailureReason.TIMEOUT, "execution deadline exceeded"));
+
+		assertEquals(JobStatusReportDecision.APPLIED, outcome.decision());
+		assertEquals(JobStatus.FAILED, status(steps.getFirst()));
+		assertEquals(JobStatus.SKIPPED, status(steps.getLast()));
+		assertEquals(List.of(steps.getFirst()), dispatchedIds());
+		assertEquals(PipelineStatus.FAILED, runs.find(runId()).orElseThrow().status());
+		assertEquals("TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	@Test
+	void expiresAJobWithAnUncertainDispatchWithoutRunningItAgain() {
+		var steps = createPipeline(step("build"), step("test", "build"));
+		runner.answer = job -> { throw new RunnerClientException(Status.Code.DEADLINE_EXCEEDED, "no acknowledgement", null); };
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals(List.of(NOW.plusSeconds(30)), runner.deadlines);
+		currentTime = NOW.plusSeconds(89);
+		progression.retryQueued();
+		assertEquals(JobStatus.QUEUED, status(steps.getFirst()));
+		currentTime = NOW.plusSeconds(90);
+		progression.retryQueued();
+
+		assertEquals(List.of(steps.getFirst()), dispatchedIds());
+		assertEquals(JobStatus.CANCELLED, status(steps.getFirst()));
+		assertEquals(JobStatus.SKIPPED, status(steps.getLast()));
+		assertEquals("EXECUTION_UNCONFIRMED", runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	private long runId() {
+		return jdbc.sql("SELECT id FROM pipeline_run").query(Long.class).single();
+	}
+
 	private void restartControlPlane() {
 		jobs = ExecutionTestSupport.jdbcJobStore(jdbc, transactions, json);
-		progression = new PipelineProgression(jobs, selector, runner, clock);
+		runs = new PipelineRunStore(jdbc, transactions);
+		lifecycle = new PipelineRunLifecycle(runs, jobs, runner,
+				new PipelineRunProperties(Duration.ofSeconds(30), Duration.ofMinutes(3), 2), clock);
+		progression = new PipelineProgression(jobs, selector, runner, clock, lifecycle);
 		recorder = ExecutionTestSupport.statusRecorder(jobs, progression::advanceAfter);
 		runner.dispatched.clear();
 	}

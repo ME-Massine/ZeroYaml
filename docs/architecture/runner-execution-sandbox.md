@@ -43,10 +43,11 @@ Runner again cannot succeed.
 | Image | `ZEROYAML_RUNNER_JOB_IMAGE` (default `alpine:3.22`). |
 | Timeout | `ZEROYAML_RUNNER_JOB_TIMEOUT` (default `10m`), covering the checkout and the command. |
 
-The `runner.v1` contract does not carry an image or a timeout yet, so both are
-Runner configuration for now. They are operator settings, never
-repository-specific decisions made in Go. Carrying them in `JobExecution` is a
-separate, cross-service contract change.
+The Runner chooses the configured image and enforces its local timeout.
+`JobSpecification.deadline` can shorten execution further. That absolute
+deadline applies from admission, including checkout. An authenticated
+`CancelJob` scopes cancellation to the active Job and its owning process.
+Both paths use the sandbox's existing detached cleanup context.
 
 ## Workspace strategy
 

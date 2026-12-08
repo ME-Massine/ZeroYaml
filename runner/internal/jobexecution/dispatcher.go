@@ -68,9 +68,10 @@ type Dispatcher struct {
 
 	// mu guards closed and orders every running.Add before Close calls
 	// running.Wait, as sync.WaitGroup requires.
-	mu      sync.Mutex
-	closed  bool
-	running sync.WaitGroup
+	mu            sync.Mutex
+	closed        bool
+	running       sync.WaitGroup
+	cancellations map[string]context.CancelFunc
 }
 
 // NewDispatcher creates a Dispatcher that runs at most maxConcurrentJobs
@@ -84,13 +85,14 @@ func NewDispatcher(
 	logger *slog.Logger,
 ) *Dispatcher {
 	return &Dispatcher{
-		lifetime: lifetime,
-		executor: executor,
-		reporter: reporter,
-		settings: settings,
-		logger:   logger,
-		now:      time.Now,
-		slots:    make(chan struct{}, maxConcurrentJobs),
+		lifetime:      lifetime,
+		executor:      executor,
+		reporter:      reporter,
+		settings:      settings,
+		logger:        logger,
+		now:           time.Now,
+		slots:         make(chan struct{}, maxConcurrentJobs),
+		cancellations: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -112,17 +114,41 @@ func (d *Dispatcher) Submit(job *runnerv1.JobSpecification) error {
 		return ErrClosed
 	}
 
+	// An in-flight duplicate is acknowledged without starting a second sandbox.
+	if _, active := d.cancellations[spec.JobID]; active {
+		return nil
+	}
 	select {
 	case d.slots <- struct{}{}:
 	default:
 		return ErrAtCapacity
 	}
 
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if deadline := job.GetDeadline(); deadline != nil {
+		ctx, cancel = context.WithDeadline(d.lifetime, deadline.AsTime())
+	} else {
+		ctx, cancel = context.WithCancel(d.lifetime)
+	}
+
+	d.cancellations[spec.JobID] = cancel
 	d.running.Add(1)
 	d.active.Add(1)
-	go d.execute(spec)
+	go d.execute(ctx, cancel, spec)
 
 	return nil
+}
+
+// Cancel signals the sandbox and reports whether it is still registered.
+func (d *Dispatcher) Cancel(jobID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cancel, active := d.cancellations[jobID]
+	if active {
+		cancel()
+	}
+	return active
 }
 
 // Close stops accepting Jobs and waits for every running execution to return,
@@ -154,20 +180,24 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 	}
 }
 
-func (d *Dispatcher) execute(spec sandbox.Spec) {
+func (d *Dispatcher) execute(ctx context.Context, cancel context.CancelFunc, spec sandbox.Spec) {
+	defer cancel()
 	defer d.running.Done()
 	defer d.active.Add(-1)
 
 	startedAt := d.now()
 	d.report(jobstatus.Running(spec.JobID, startedAt))
 
-	result := d.executor.Run(d.lifetime, spec)
+	result := d.executor.Run(ctx, spec)
 	completedAt := d.now()
 
 	// The containers are gone once Run returns, so the slot is released before
 	// the terminal report: a Control Plane that dispatches the next pipeline
 	// step when that report arrives must find the capacity free.
+	d.mu.Lock()
+	delete(d.cancellations, spec.JobID)
 	<-d.slots
+	d.mu.Unlock()
 
 	d.logResult(spec, result, completedAt.Sub(startedAt))
 	d.report(terminalReport(spec.JobID, startedAt, completedAt, result))

@@ -43,6 +43,11 @@ func main() {
 // Keeping the wiring here leaves main free of error handling and makes the
 // startup and shutdown order explicit.
 func run() error {
+	cancellationKey := os.Getenv("ZEROYAML_JOB_CANCELLATION_KEY")
+	if cancellationKey != "" && len(cancellationKey) < 32 {
+		return fmt.Errorf("ZEROYAML_JOB_CANCELLATION_KEY must contain at least 32 bytes")
+	}
+
 	cfg, err := runnerconfig.Load()
 	if err != nil {
 		return fmt.Errorf("invalid runner configuration: %w", err)
@@ -149,7 +154,7 @@ func run() error {
 
 	runnerv1.RegisterRunnerServiceServer(
 		server,
-		grpcserver.New(identity, dispatcher, logger),
+		grpcserver.NewWithCancellation(identity, dispatcher, logger, cancellationKey),
 	)
 
 	log.Printf(

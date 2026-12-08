@@ -1,6 +1,10 @@
 package io.zeroyaml.controlplane.runner;
 
+import java.time.Instant;
+
 import io.zeroyaml.controlplane.domain.job.Job;
+import io.zeroyaml.controlplane.domain.job.JobId;
+import io.zeroyaml.controlplane.domain.job.RunnerAssignment;
 
 /**
  * Control Plane boundary for the small set of Runner calls needed by this service.
@@ -25,4 +29,14 @@ public interface RunnerClient {
 	 * @return the Runner acknowledgment for that Job
 	 */
 	JobDispatchResult dispatchJob(Job job);
+
+	/** Dispatches with a hard execution deadline, independent of the RPC deadline. */
+	default JobDispatchResult dispatchJob(Job job, Instant deadline) {
+		return dispatchJob(job);
+	}
+
+	/** Signals cancellation on the assigned Runner and reports whether cleanup is still pending. */
+	default boolean cancelJob(JobId job, RunnerAssignment runner) {
+		throw new UnsupportedOperationException("Runner cancellation is unavailable");
+	}
 }

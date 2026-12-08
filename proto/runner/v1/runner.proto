@@ -28,6 +28,9 @@ service RunnerService {
   //     JOB_REJECTED and a rejection reason, because the refusal is a Runner
   //     state decision the Control Plane must record rather than retry blindly.
   rpc RunJob(RunJobRequest) returns (RunJobResponse);
+
+  // Signal cancellation for an active Job on the addressed Runner process.
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
 }
 
 // RunnerRegistrationService is implemented by the Control Plane. The Runner
@@ -134,6 +137,23 @@ message JobSpecification {
 
   JobRepository repository = 2;
   JobExecution execution = 3;
+  // Absolute upper bound on execution, including checkout. Older callers may omit it.
+  google.protobuf.Timestamp deadline = 4;
+  // When set, only the selected Runner process may accept this Job.
+  string expected_instance_id = 5;
+}
+
+message CancelJobRequest {
+  string job_id = 1;
+  string runner_id = 2;
+  string instance_id = 3;
+  // HMAC-SHA256 over the versioned cancellation purpose and these three identifiers.
+  bytes authentication = 4;
+}
+
+message CancelJobResponse {
+  // True while the addressed Job is still registered for execution or cleanup.
+  bool active = 1;
 }
 
 // JobRepository is provider-neutral source context. The Runner resolves it by

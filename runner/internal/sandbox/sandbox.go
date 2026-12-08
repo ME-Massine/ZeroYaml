@@ -226,7 +226,7 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 			s.remove(ctx, executionID, "workspace volume", "volume", "rm", "--force", names.volume)
 		}
 
-		return s.interrupted(ctx, runCtx, spec, "workspace creation", err)
+		return s.interrupted(ctx, runCtx, "workspace creation", err)
 	}
 
 	claimant, err := s.workspaceClaimant(ctx, names)
@@ -236,7 +236,7 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 		s.logger.WarnContext(ctx, "workspace volume ownership could not be verified; volume left for manual cleanup",
 			slog.String("execution_id", executionID), slog.String("error", err.Error()))
 
-		return s.interrupted(ctx, runCtx, spec, "workspace ownership check", err)
+		return s.interrupted(ctx, runCtx, "workspace ownership check", err)
 	}
 	if claimant != claim {
 		s.logger.WarnContext(ctx, "workspace volume already belongs to another execution",
@@ -251,7 +251,7 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 
 	checkoutExitCode, err := s.runContainer(ctx, runCtx, executionID, names.checkout, checkoutCreateArgs(spec, names), nil)
 	if err != nil {
-		return s.interrupted(ctx, runCtx, spec, "source checkout", err)
+		return s.interrupted(ctx, runCtx, "source checkout", err)
 	}
 	if checkoutExitCode != 0 {
 		return Result{
@@ -265,7 +265,7 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 
 	exitCode, err := s.runContainer(ctx, runCtx, executionID, names.job, jobCreateArgs(spec, names, s.logs != nil), output)
 	if err != nil {
-		return s.interrupted(ctx, runCtx, spec, "job command", err)
+		return s.interrupted(ctx, runCtx, "job command", err)
 	}
 
 	if exitCode != 0 {
@@ -414,15 +414,15 @@ func stopLogs(followed <-chan error, stopFollowing context.CancelFunc, capture *
 // interrupted classifies an execution that stopped before a command exited.
 // Cancellation is checked before the deadline because a Runner shutdown must
 // be reported as a cancellation even if the time budget also ran out.
-func (s *Sandbox) interrupted(ctx context.Context, runCtx context.Context, spec Spec, stage string, err error) Result {
-	if ctx.Err() != nil {
+func (s *Sandbox) interrupted(ctx context.Context, runCtx context.Context, stage string, err error) Result {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return Result{Outcome: OutcomeCancelled, Message: fmt.Sprintf("execution cancelled during %s", stage)}
 	}
 
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return Result{
 			Outcome: OutcomeTimedOut,
-			Message: fmt.Sprintf("execution exceeded its %s time budget during %s", spec.Timeout, stage),
+			Message: fmt.Sprintf("execution deadline exceeded during %s", stage),
 		}
 	}
 

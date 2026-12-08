@@ -2,9 +2,14 @@ package io.zeroyaml.controlplane.runner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -19,6 +24,8 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
+import io.zeroyaml.contracts.runner.v1.CancelJobRequest;
+import io.zeroyaml.contracts.runner.v1.CancelJobResponse;
 import io.zeroyaml.contracts.runner.v1.JobAcceptance;
 import io.zeroyaml.contracts.runner.v1.PingRequest;
 import io.zeroyaml.contracts.runner.v1.PingResponse;
@@ -85,6 +92,50 @@ class GrpcRunnerClientTest {
 		assertEquals("3af0394", request.getJob().getRepository().getRevision());
 		assertEquals(List.of("go", "test", "./..."), request.getJob().getExecution().getCommandList());
 		assertEquals("runner", request.getJob().getExecution().getWorkingDirectory());
+	}
+
+	@Test
+	void sendsTheExpectedRunnerAndExecutionDeadline() throws IOException {
+		var assignment = new RunnerAssignment("runner-dev-01", "instance-1");
+		var runner = new DispatchService(response -> response.setAcceptance(JobAcceptance.JOB_ACCEPTED)
+				.setRunnerId(assignment.runnerId()).setInstanceId(assignment.instanceId()));
+		var client = startRunner(runner);
+		var job = newJob();
+		job.queue(job.createdAt());
+		job.assign(assignment);
+		var deadline = job.createdAt().plusSeconds(5).plusNanos(123);
+
+		client.dispatchJob(job, deadline);
+
+		var specification = runner.lastRequest.getJob();
+		assertEquals(deadline, Instant.ofEpochSecond(specification.getDeadline().getSeconds(),
+				specification.getDeadline().getNanos()));
+		assertEquals(assignment.instanceId(), specification.getExpectedInstanceId());
+	}
+
+	@Test
+	void authenticatesCancellationForTheJobAndRunnerInstance() throws Exception {
+		var assignment = new RunnerAssignment("runner-dev-01", "instance-1");
+		var job = newJob();
+		var key = "a".repeat(32);
+		var mac = Mac.getInstance("HmacSHA256");
+		mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+		var expected = mac.doFinal(("zeroyaml.cancel-job.v1\0" + job.id().value()
+				+ "\0runner-dev-01\0instance-1").getBytes(StandardCharsets.UTF_8));
+		startRunner(new RunnerServiceGrpc.RunnerServiceImplBase() {
+			@Override
+			public void cancelJob(CancelJobRequest request, StreamObserver<CancelJobResponse> response) {
+				assertEquals(job.id().value().toString(), request.getJobId());
+				assertEquals(assignment.runnerId(), request.getRunnerId());
+				assertEquals(assignment.instanceId(), request.getInstanceId());
+				assertEquals(HexFormat.of().formatHex(expected),
+						HexFormat.of().formatHex(request.getAuthentication().toByteArray()));
+				response.onNext(CancelJobResponse.newBuilder().setActive(true).build());
+				response.onCompleted();
+			}
+		});
+		var client = new GrpcRunnerClient(channel, Duration.ofSeconds(1), Duration.ofSeconds(1), key);
+		assertTrue(client.cancelJob(job.id(), assignment));
 	}
 
 	@Test

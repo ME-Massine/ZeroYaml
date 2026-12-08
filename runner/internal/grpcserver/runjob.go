@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	runnerv1 "github.com/MohamedMBG/ZeroYaml/runner/gen/runner/v1"
@@ -51,7 +52,7 @@ func (s *Server) RunJob(
 		return nil, abandoned
 	}
 
-	response, err := s.acknowledgeJob(req)
+	response, err := s.acknowledgeJob(ctx, req)
 	s.logRunJob(ctx, req, response, err)
 
 	return response, err
@@ -72,7 +73,7 @@ func (s *Server) RunJob(
 // such as one with an unsupported repository scheme, is answered with
 // FAILED_PRECONDITION, since dispatching it again to the same Runner cannot
 // succeed.
-func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobResponse, error) {
+func (s *Server) acknowledgeJob(ctx context.Context, req *runnerv1.RunJobRequest) (*runnerv1.RunJobResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "run job request must be present")
 	}
@@ -93,6 +94,18 @@ func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobRe
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	if instance := req.GetJob().GetExpectedInstanceId(); instance != "" && instance != s.identity.InstanceID {
+		return nil, status.Error(codes.FailedPrecondition, "dispatch targets another Runner instance")
+	}
+	if deadline := req.GetJob().GetDeadline(); deadline != nil {
+		if err := deadline.CheckValid(); err != nil {
+			return nil, status.Error(codes.InvalidArgument, "job deadline is invalid")
+		}
+		if !deadline.AsTime().After(time.Now()) {
+			return nil, status.Error(codes.FailedPrecondition, "job execution deadline has expired")
+		}
+	}
+
 	if !s.identity.AcceptingWork || s.jobs == nil {
 		return s.rejectJob(
 			req.GetJob().GetJobId(),
@@ -101,6 +114,9 @@ func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobRe
 		), nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := s.jobs.Submit(req.GetJob()); err != nil {
 		return s.answerSubmitFailure(req.GetJob().GetJobId(), err)
 	}

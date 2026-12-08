@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-08 (Phase 3: #170 and #173 merged through #287 and #288)
+Last updated: 2026-12-08 (Phase 3: local implementation for #171)
 
 Current phase: 3
 
@@ -189,7 +189,8 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 ## In progress
 
-- Issue #171, run cancellation, timeouts, and retry policy, is the remaining open Phase 3 child issue. The Phase 3 parent issue #168 remains open.
+- Implemented #171 locally for review. V5 persists run outcomes and stop requests, and the operator API can cancel active work over the authenticated Runner RPC. Per-Job and per-run deadlines bound execution and trigger sandbox cleanup. The Control Plane retries explicit Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after their deadline and cleanup grace. Issue #171 and Phase 3 parent #168 remain open.
+- Local validation for #171 passed on Windows. Maven verify with `ZEROYAML_E2E_TESTS=1` ran 641 tests, including both Docker end-to-end tests. The Runner suite passed with and without Docker sandbox integration enabled, and `git diff --check` passed.
 
 ## Roadmap
 
@@ -208,9 +209,9 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Execute the runbook paths that were never run (the bash blocks on Linux or macOS, the PowerShell blocks on Windows PowerShell 5.1, a host `go run` Runner on Windows, Job log and lifecycle event observation, and Section 7.5), or track them in a follow-up issue. Issue #32 is already closed, so nothing else records them.
 - Set `ZEROYAML_RUNNER_JOB_IMAGE` to a pinned image that provides a JDK, in every environment that runs the Maven scenario. The default `alpine:3.22` has no Java, so its build step fails.
 - Provide a read-only `ZEROYAML_GITHUB_API_TOKEN` wherever private repositories are connected. Without it, the Git Trees API answers `404` and no Jobs are created.
-- Carry the Job image and timeout in the `runner.v1` contract so they come from the Job definition instead of Runner configuration; this is a cross-service contract change that needs its own issue.
+- Carry the Job image in the `runner.v1` contract when image selection moves to the Job definition. #171 supplies an execution deadline.
 - Create the `zeroyaml.job-lifecycle.v1` topic with chosen partitions and retention in any environment other than local before enabling publication there.
-- Continue Phase 3 with cancellation, timeouts, and retry (#171). #171 also derives and records the run status from Job outcomes, including whether a run that both failed and was cancelled ends `FAILED` or `CANCELLED`. Control Plane-initiated cancellation from #171 must cancel the Runner execution context so that the #172 cleanup path runs.
+- Review #171 and verify deployment with matching cancellation keys and synchronized clocks. Close Phase 3 after #171 and parent #168 are closed.
 
 ## Risks and blockers
 
@@ -223,7 +224,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Queueing, cancellation, and skipping have no lifecycle event types. Orchestration queues and cancels Jobs (#30) and skips them (#170). Without `job.queued`, `job.cancelled`, or `job.skipped` events, a consumer cannot tell a cancelled or skipped step from one that is still waiting. Adding those types needs its own issue.
 - Rolling back the #170 V4 migration restores a pre-V4 backup, including Flyway history. Writes after the backup require separate reconciliation. See [V4 rollback](./architecture/job-persistence.md#roll-back-v4).
 - Since #170, several ready steps are dispatched at once to the single configured Runner endpoint. A Runner without enough free slots refuses the rest as unavailable, and those Jobs wait for the five-second retry scan, so a wide graph on a small Runner starts its steps in waves.
-- While an unreachable Runner is still considered healthy, each push, completion, or retry scan can leave one more Job queued and assigned with an unknown dispatch outcome. Recovering those Jobs is Phase 5 work (#210).
+- An uncertain dispatch retains its assignment and can still accept a Runner report. #171 settles it after the execution deadline and cleanup grace. Broader dispatch recovery remains Phase 5 work (#210).
 - With #19 applied, the Control Plane needs a reachable PostgreSQL database at startup, because Flyway migrates before the service accepts traffic. Control Plane tests start a `postgres:16-alpine` container through Testcontainers, so `mvnw test` and `mvnw verify` need a running Docker daemon.
 - The #19 unique constraint covers `DISCONNECTED` connections, so a disconnected repository cannot be connected again yet. Reactivating or archiving the old row needs its own issue together with a reconnect flow.
 - Neither side retries a status report. A report lost in transit is recovered by the reconciliation rules rather than by resending; bounded retry with backoff remains Phase 5 work.
@@ -240,8 +241,9 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - A Runner restarted after an accepted registration is rejected with an identity conflict until the Control Plane restarts, because each Runner process generates a new instance identifier and the in-memory registry never releases the earlier one. The runbook documents the workaround; releasing or replacing a stale registration is tracked as issue #271.
 - The #24 selector checks liveness and startup Docker capability only; current readiness, capacity, and network reachability are not reported by the existing heartbeat. Dispatch still reaches one configured endpoint (`zeroyaml.runner.host`, `zeroyaml.runner.port`). The #30 implementation enforces the selection against that endpoint: an acknowledgment from any Runner process other than the selected one cancels the Job. Routing to several Runners needs its own issue.
 - Job creation for #23 is idempotent across Control Plane restarts because the #28 store makes recorded Jobs durable. A changed plan for a revision still records new Jobs beside the earlier plan; deciding whether to stop or supersede them belongs to Phase 3. The webhook path calls Job creation, so a redelivered push records no new Jobs.
-- #30 orchestration is not durable. Pushes and step completions wait in a process-local queue of 64 entries, so a Control Plane restart loses waiting work. A redelivered push dispatches a step that waited for a Runner and advances a pipeline whose completion was lost. A Job whose `RunJob` outcome is unknown stays queued and assigned even then; recovering it is Phase 5 work (#210).
-- Every pipeline step runs with the Runner's configured Job image and timeout, because `runner.v1` does not carry them. The default `alpine:3.22` image has no JDK, so the Maven scenario needs `ZEROYAML_RUNNER_JOB_IMAGE` set to an image that provides one.
+- Pushes awaiting plan creation still need redelivery after a restart. #171 scans stored open runs to recover progression and cancellation independently of the process-local queue.
+- Every pipeline step runs with the Runner image. #171 applies the earlier of the local timeout and the dispatched deadline. The default `alpine:3.22` image has no JDK. Set `ZEROYAML_RUNNER_JOB_IMAGE` to an image that provides one for Maven.
+- The operator API is disabled until native HTTPS and a distinct operator token and shared Runner cancellation key are configured. Deploy the new Runner first. When it cannot confirm cleanup, the Control Plane settles the run after deadline and grace.
 - The Runner's single startup registration attempt can exceed its `5s` default bound when resolving `localhost` is slow, which was observed on Windows and leaves the Runner unavailable. The likely cause, found during #31, is grpc-go's `_grpc_config` TXT lookup, which the registration, heartbeat, and status clients still perform; the Job log client disables it. The runbook documents the `127.0.0.1` workaround; no retry exists for the startup registration yet, and bounded retry is tracked as issue #272.
 
 ## Update policy

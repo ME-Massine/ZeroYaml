@@ -18,9 +18,11 @@ language.
 | `job.repository.revision` | Immutable source revision, so a Job stays reproducible. |
 | `job.execution.command` | Ordered argument list; the first element is the executable. |
 | `job.execution.working_directory` | Directory inside the checked-out repository in which the command runs. |
+| `job.deadline` | Optional absolute execution deadline. The earlier of this deadline and the Runner's local timeout applies. |
+| `job.expected_instance_id` | Optional process identity that must match the serving Runner. |
 
-The request carries no scheduling, retry, timeout, or capability policy. Those
-decisions stay in the Control Plane.
+The Control Plane owns scheduling and retry policy. The Runner rejects an
+expired deadline or an instance mismatch with `FAILED_PRECONDITION`.
 
 ## Response
 
@@ -68,13 +70,29 @@ contract grants no access to directories outside the workspace.
 
 A Runner accepts a Job only when it is `READY`, its Docker daemon answered at
 startup, and it has a free execution slot; a busy or shutting-down Runner
-rejects the Job with `JOB_REJECTION_RUNNER_UNAVAILABLE`. An acknowledgment means
-the Runner started the execution in the Docker sandbox described in
+rejects the Job with `JOB_REJECTION_RUNNER_UNAVAILABLE`. While a Job remains
+active, a duplicate dispatch for its ID acknowledges the original admission.
+The Runner executes admitted Jobs in the Docker sandbox described in
 [`runner-execution-sandbox.md`](./runner-execution-sandbox.md). The execution
 result travels separately through `JobExecutionStatusService`, and log
 streaming is a separate contract.
 
+## Cancellation
+
+`RunnerService.CancelJob` signals one active Job's execution context and returns
+whether the Job is still registered on the addressed process. Docker resources
+are removed through the regular sandbox cleanup path. Requests are idempotent.
+The HMAC-SHA256 tag uses the shared cancellation key and a UTF-8 message with
+four NUL-separated values in order `zeroyaml.cancel-job.v1`, Job ID, Runner ID,
+and instance ID. The key is configured through the environment and is never
+sent on the wire.
+
 ## Compatibility
+
+Deploy the updated Runner before enabling cancellation on the Control Plane.
+Older callers can omit the new fields. Older Runners ignore them and return
+`UNIMPLEMENTED` for cancellation, so they continue to rely on their local
+execution timeout.
 
 The protobuf package is `zeroyaml.runner.v1`. Evolution is additive: new fields
 take new field numbers, removed field numbers are never reused, and new
