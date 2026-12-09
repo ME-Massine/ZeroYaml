@@ -1,5 +1,7 @@
 # ZeroYAML
 
+![ZeroYAML: CI/CD without the YAML](docs/images/zeroyaml-banner.png)
+
 ZeroYAML is a developer platform that turns a connected Git repository
 into an executable CI/CD pipeline without requiring developers to write
 and maintain large YAML workflow files.
