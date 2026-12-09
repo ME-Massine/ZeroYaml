@@ -279,7 +279,8 @@ class PipelineRunLifecycle {
 					var id = step.reference().jobId();
 					if (step.status() == JobStatus.FAILED) {
 						var code = jobs.find(id).orElseThrow().failure().orElseThrow().code();
-						if ("TIMEOUT".equals(code) && runDeadline(run).equals(runs.dispatch(id).deadline())) {
+						if ("TIMEOUT".equals(code) && jobs.find(id).orElseThrow().completedAt()
+                                .filter(time -> !time.isBefore(runDeadline(run))).isPresent()) {
 							failure = StopReason.RUN_TIMEOUT.name();
 							break;
 						}

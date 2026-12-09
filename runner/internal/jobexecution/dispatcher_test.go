@@ -465,3 +465,27 @@ func newTestJob() *runnerv1.JobSpecification {
 		},
 	}
 }
+
+func TestIncompleteCleanupQuarantinesRunnerCapacity(t *testing.T) {
+	executor := newScriptedExecutor(sandbox.Result{Outcome: sandbox.OutcomeExecutionError, CleanupIncomplete: true, Message: "cleanup incomplete"})
+	close(executor.release)
+	reporter := &recordingReporter{}
+	dispatcher := newTestDispatcher(context.Background(), executor, reporter, 1)
+	if err := dispatcher.Submit(newTestJob()); err != nil {
+		t.Fatal(err)
+	}
+	reporter.waitForReports(t, 2)
+	if !dispatcher.Cancel("job-1") {
+		t.Fatal("incomplete cleanup lost its cancellation entry")
+	}
+	if err := dispatcher.Submit(newTestJob()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Submit = %v, want quarantined Runner", err)
+	}
+	if len(dispatcher.slots) != 1 {
+		t.Fatal("incomplete cleanup released capacity")
+	}
+	if reporter.all()[1].FailureReason != jobstatus.FailureExecutionError {
+		t.Fatal("cleanup failure was not propagated")
+	}
+	closeDispatcher(t, dispatcher)
+}

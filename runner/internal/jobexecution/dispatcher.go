@@ -191,12 +191,18 @@ func (d *Dispatcher) execute(ctx context.Context, cancel context.CancelFunc, spe
 	result := d.executor.Run(ctx, spec)
 	completedAt := d.now()
 
-	// The containers are gone once Run returns, so the slot is released before
+	// Confirmed cleanup releases the slot before
 	// the terminal report: a Control Plane that dispatches the next pipeline
 	// step when that report arrives must find the capacity free.
 	d.mu.Lock()
-	delete(d.cancellations, spec.JobID)
-	<-d.slots
+	if result.CleanupIncomplete {
+		// Keep the slot and cancellation entry quarantined. A terminal error
+		// describes incomplete cleanup without admitting replacement work.
+		d.closed = true
+	} else {
+		delete(d.cancellations, spec.JobID)
+		<-d.slots
+	}
 	d.mu.Unlock()
 
 	d.logResult(spec, result, completedAt.Sub(startedAt))

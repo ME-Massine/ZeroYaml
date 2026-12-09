@@ -122,12 +122,19 @@ checkout and typical builds need network access.
 
 ## Lifecycle and cleanup
 
+A failed container or volume removal produces an execution error with explicit
+incomplete-cleanup metadata. The Dispatcher retains the occupied slot and
+cancellation entry, closes admission, and reports the cleanup failure. The Runner
+requires operator recovery of the labelled resources and a process restart before
+accepting more work. Its heartbeat may still appear healthy, but dispatch is
+refused while admission is closed.
+
 The Runner drives the Docker CLI with explicit argument vectors: `volume
 create` and `volume inspect` (the claim check), then for each container
 `create`, `start`, `wait`, and `rm --force`, and finally `volume rm --force`. Containers are removed explicitly rather than
 with `--rm`, so `docker wait` can always read the exit code first.
 
-Every resource is removed before the execution returns, whether the command
+Resource removal is attempted before the execution returns, whether the command
 succeeded, failed, timed out, or was cancelled. Removal runs with its own
 30-second context detached from the execution, so a cancelled or timed-out
 execution still cleans up. Every failed `create` is followed by a removal by
@@ -136,7 +143,8 @@ created: the daemon may have created the resource and then lost the response,
 for example when the CLI was interrupted during a slow image pull or the
 connection broke. That removal usually finds nothing, so its failure is logged
 at `DEBUG`; a failed removal of a resource that was created is logged at `WARN`
-with the execution ID. Neither ever changes the reported result. Leftovers can
+with the execution ID. A failed removal is reported as incomplete cleanup, including
+when a failed create left the resource state uncertain. Leftovers can
 be listed with:
 
 ```powershell

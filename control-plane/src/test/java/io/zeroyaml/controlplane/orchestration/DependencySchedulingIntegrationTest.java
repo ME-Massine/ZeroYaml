@@ -297,6 +297,29 @@ class DependencySchedulingIntegrationTest {
 		assertEquals("EXECUTION_UNCONFIRMED", runs.find(runId()).orElseThrow().failureCode());
 	}
 
+	@Test
+	void shorterRunnerTimeoutDoesNotBecomeRunTimeoutWhenDeadlinesMatch() {
+		verifyTimeoutCause(175, "TIMEOUT");
+	}
+
+	@Test
+	void timeoutReportedAtRunDeadlineRetainsRunTimeoutCause() {
+		verifyTimeoutCause(180, "RUN_TIMEOUT");
+	}
+
+	private void verifyTimeoutCause(int completedSeconds, String expected) {
+		var id = createPipeline(step("build")).getFirst();
+		currentTime = NOW.plusSeconds(170);
+		progression.advance(PIPELINE, SOURCE);
+		var started = currentTime.plusSeconds(1);
+		recorder.record(JobStatusReport.running(id, RUNNER, started));
+		currentTime = NOW.plusSeconds(completedSeconds);
+		recorder.record(JobStatusReport.failed(id, RUNNER, started, currentTime, null,
+				JobExecutionFailureReason.TIMEOUT, "execution deadline exceeded"));
+		assertEquals(NOW.plusSeconds(180), runs.dispatch(id).deadline());
+		assertEquals(expected, runs.find(runId()).orElseThrow().failureCode());
+	}
+
 	private long runId() {
 		return jdbc.sql("SELECT id FROM pipeline_run").query(Long.class).single();
 	}

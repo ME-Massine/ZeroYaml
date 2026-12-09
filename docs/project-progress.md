@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-08 (Phase 3: local implementation for #171)
+Last updated: 2026-12-09 (Phase 3: PR #290 requested changes)
 
 Current phase: 3
 
@@ -190,6 +190,8 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 ## In progress
 
 - Implemented #171 locally for review. V5 persists run outcomes and stop requests, and the operator API can cancel active work over the authenticated Runner RPC. Per-Job and per-run deadlines bound execution and trigger sandbox cleanup. The Control Plane retries explicit Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after their deadline and cleanup grace. Issue #171 and Phase 3 parent #168 remain open.
+- PR #290 review fixes are local and unmerged. Failed Docker removal now propagates incomplete cleanup and quarantines Runner admission. Timeout classification checks the reported completion time against the run deadline. Added an HTTPS operator cancellation test using a real Runner and Docker resources, plus cleanup-failure and timeout-cause regression tests.
+- PR #290 local verification passed with 644 Maven tests and no skips using `ZEROYAML_E2E_TESTS=1`, the Go suite including Docker sandbox integration, and `git diff --check`. Failed cleanup requires labelled-resource recovery and Runner restart before admission resumes.
 - Local validation for #171 passed on Windows. Maven verify with `ZEROYAML_E2E_TESTS=1` ran 641 tests, including both Docker end-to-end tests. The Runner suite passed with and without Docker sandbox integration enabled, and `git diff --check` passed.
 
 ## Roadmap

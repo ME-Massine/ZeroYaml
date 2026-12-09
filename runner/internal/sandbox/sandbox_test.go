@@ -440,14 +440,33 @@ func TestRunChecksTheWorkspaceClaimWithALiveContextAfterCancellation(t *testing.
 	docker.assertCleanedUp(t, "zeroyaml-"+testExecutionID+"-checkout")
 }
 
-func TestRunLogsAFailedCleanupWithoutChangingTheResult(t *testing.T) {
+func TestRunPropagatesIncompleteCleanup(t *testing.T) {
+	for _, resource := range []string{"volume rm", "rm job-id", "rm checkout-id"} {
+		t.Run(resource, func(t *testing.T) {
+			docker := newFakeDocker()
+			docker.failures[resource] = errors.New("removal failed")
+			result := newTestSandbox(docker).Run(context.Background(), testSpec())
+			if result.Outcome != OutcomeExecutionError || !result.CleanupIncomplete {
+				t.Fatalf("result = %+v, want incomplete cleanup", result)
+			}
+		})
+	}
+}
+
+func TestCancelledJobPropagatesFailedContainerRemoval(t *testing.T) {
 	docker := newFakeDocker()
-	docker.failures["volume rm"] = errors.New("docker volume: exit status 1: volume is in use")
-
-	result := newTestSandbox(docker).Run(context.Background(), testSpec())
-
-	if result.Outcome != OutcomeSucceeded {
-		t.Errorf("Outcome = %s, want %s despite the cleanup failure", result.Outcome, OutcomeSucceeded)
+	docker.failures["rm job-id"] = errors.New("Docker unavailable")
+	docker.blockOnWait["job-id"] = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	docker.onWait = func(id string) {
+		if id == "job-id" {
+			cancel()
+		}
+	}
+	result := newTestSandbox(docker).Run(ctx, testSpec())
+	if !result.CleanupIncomplete || result.Outcome != OutcomeExecutionError {
+		t.Fatalf("result = %+v, want explicit cleanup error", result)
 	}
 }
 
