@@ -299,15 +299,15 @@ class DependencySchedulingIntegrationTest {
 
 	@Test
 	void shorterRunnerTimeoutDoesNotBecomeRunTimeoutWhenDeadlinesMatch() {
-		verifyTimeoutCause(175, "TIMEOUT");
+		verifyTimeoutCause(185, JobExecutionFailureReason.TIMEOUT, "TIMEOUT");
 	}
 
 	@Test
 	void timeoutReportedAtRunDeadlineRetainsRunTimeoutCause() {
-		verifyTimeoutCause(180, "RUN_TIMEOUT");
+		verifyTimeoutCause(175, JobExecutionFailureReason.RUN_TIMEOUT, "RUN_TIMEOUT");
 	}
 
-	private void verifyTimeoutCause(int completedSeconds, String expected) {
+	private void verifyTimeoutCause(int completedSeconds, JobExecutionFailureReason cause, String expected) {
 		var id = createPipeline(step("build")).getFirst();
 		currentTime = NOW.plusSeconds(170);
 		progression.advance(PIPELINE, SOURCE);
@@ -315,9 +315,52 @@ class DependencySchedulingIntegrationTest {
 		recorder.record(JobStatusReport.running(id, RUNNER, started));
 		currentTime = NOW.plusSeconds(completedSeconds);
 		recorder.record(JobStatusReport.failed(id, RUNNER, started, currentTime, null,
-				JobExecutionFailureReason.TIMEOUT, "execution deadline exceeded"));
+				cause, "execution deadline exceeded"));
 		assertEquals(NOW.plusSeconds(180), runs.dispatch(id).deadline());
 		assertEquals(expected, runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	@Test
+	void capacityWaitsOutliveTheRetryBudgetAndResumeWhenTheSlotIsFree() {
+		var steps = createPipeline(step("build"), step("lint"));
+		var busy = new java.util.concurrent.atomic.AtomicBoolean(true);
+		runner.answer = job -> job.id().equals(steps.get(1)) && busy.get()
+				? JobDispatchResult.rejected(job.id(), JobRejectionReason.AT_CAPACITY, RUNNER, "one slot occupied")
+				: JobDispatchResult.accepted(job.id(), RUNNER, "accepted");
+		progression.advance(PIPELINE, SOURCE);
+		for (int attempt = 1; attempt <= 5; attempt++) {
+			currentTime = NOW.plusSeconds(attempt * 5);
+			progression.retryQueued();
+			assertEquals(JobStatus.QUEUED, status(steps.get(1)));
+			assertEquals(0, runs.dispatch(steps.get(1)).attempts());
+		}
+		busy.set(false);
+		currentTime = NOW.plusSeconds(30);
+		succeed(steps.getFirst());
+		assertTrue(jobs.find(steps.get(1)).orElseThrow().runnerAssignment().isPresent());
+		succeed(steps.get(1));
+		assertEquals(PipelineStatus.SUCCEEDED, runs.find(runId()).orElseThrow().status());
+	}
+
+	@Test
+	void quarantineHasAnExplicitFinalDispatchReason() {
+		var id = createPipeline(step("build")).getFirst();
+		runner.answer = job -> JobDispatchResult.rejected(job.id(), JobRejectionReason.QUARANTINED, RUNNER, "cleanup pending");
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals("DISPATCH_QUARANTINED", runs.find(runId()).orElseThrow().failureCode());
+		assertEquals(1, runs.dispatch(id).attempts());
+	}
+
+	@Test
+	void capacityWaitingNearTheDeadlineEndsAsRunTimeout() {
+		var id = createPipeline(step("build")).getFirst();
+		runner.answer = job -> JobDispatchResult.rejected(job.id(), JobRejectionReason.AT_CAPACITY, RUNNER, "busy");
+		currentTime = NOW.plusSeconds(179);
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals(JobStatus.QUEUED, status(id));
+		currentTime = NOW.plusSeconds(180);
+		progression.retryQueued();
+		assertEquals("RUN_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
 	}
 
 	private long runId() {

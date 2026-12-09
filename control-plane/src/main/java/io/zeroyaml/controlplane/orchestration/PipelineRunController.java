@@ -19,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStatus;
+import io.zeroyaml.controlplane.runner.JobCancellationProperties;
 import io.zeroyaml.controlplane.orchestration.PipelineRunLifecycle.CancelResult;
 import io.zeroyaml.controlplane.orchestration.PipelineRunStore.StopReason;
 
@@ -35,12 +36,13 @@ class PipelineRunController {
 
 	PipelineRunController(PipelineRunLifecycle lifecycle, PipelineOrchestrator orchestrator, ServerProperties server,
 			@Value("${ZEROYAML_PIPELINE_OPERATOR_TOKEN:}") String token,
-			@Value("${ZEROYAML_JOB_CANCELLATION_KEY:}") String cancellationKey) {
+			JobCancellationProperties cancellation) {
+		var cancellationKey = cancellation.key();
 		this.lifecycle = lifecycle;
 		this.orchestrator = orchestrator;
 		this.tokenDigest = token.isEmpty() ? null : digest(token);
 		if (tokenDigest != null && (token.getBytes(StandardCharsets.UTF_8).length < 32
-				|| cancellationKey.getBytes(StandardCharsets.UTF_8).length < 32 || token.equals(cancellationKey))) {
+				|| cancellationKey.isEmpty() || token.equals(cancellationKey))) {
 			throw new IllegalStateException("Configure distinct ZEROYAML_PIPELINE_OPERATOR_TOKEN and "
 					+ "ZEROYAML_JOB_CANCELLATION_KEY values of at least 32 bytes");
 		}

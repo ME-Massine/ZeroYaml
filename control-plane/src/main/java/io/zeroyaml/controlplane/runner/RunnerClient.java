@@ -35,6 +35,14 @@ public interface RunnerClient {
 		return dispatchJob(job);
 	}
 
+	/** Dispatches with the deadline scope needed to report an explicit timeout cause. */
+	default JobDispatchResult dispatchJob(Job job, Instant deadline, boolean runDeadline) {
+		return dispatchJob(job, deadline);
+	}
+
+	/** Whether authenticated cancellation is configured. */
+	default boolean cancellationEnabled() { return true; }
+
 	/** Signals cancellation on the assigned Runner and reports whether cleanup is still pending. */
 	default boolean cancelJob(JobId job, RunnerAssignment runner) {
 		throw new UnsupportedOperationException("Runner cancellation is unavailable");

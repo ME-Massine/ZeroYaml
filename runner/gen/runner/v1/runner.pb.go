@@ -246,6 +246,10 @@ const (
 	// The Runner is not accepting work, for example while starting or draining.
 	// The Control Plane may dispatch the Job to another Runner.
 	JobRejectionReason_JOB_REJECTION_RUNNER_UNAVAILABLE JobRejectionReason = 2
+	// Backpressure. Wait for capacity within the run deadline.
+	JobRejectionReason_JOB_REJECTION_AT_CAPACITY JobRejectionReason = 3
+	// Cleanup is unconfirmed. Operator recovery is required.
+	JobRejectionReason_JOB_REJECTION_QUARANTINED JobRejectionReason = 4
 )
 
 // Enum value maps for JobRejectionReason.
@@ -254,11 +258,15 @@ var (
 		0: "JOB_REJECTION_REASON_UNSPECIFIED",
 		1: "JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION",
 		2: "JOB_REJECTION_RUNNER_UNAVAILABLE",
+		3: "JOB_REJECTION_AT_CAPACITY",
+		4: "JOB_REJECTION_QUARANTINED",
 	}
 	JobRejectionReason_value = map[string]int32{
 		"JOB_REJECTION_REASON_UNSPECIFIED":           0,
 		"JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION": 1,
 		"JOB_REJECTION_RUNNER_UNAVAILABLE":           2,
+		"JOB_REJECTION_AT_CAPACITY":                  3,
+		"JOB_REJECTION_QUARANTINED":                  4,
 	}
 )
 
@@ -362,6 +370,8 @@ const (
 	// The Runner could not execute the Job at all, for example because the
 	// workspace or the executor could not be prepared.
 	JobExecutionFailureReason_JOB_EXECUTION_FAILURE_EXECUTION_ERROR JobExecutionFailureReason = 4
+	// The dispatched run deadline fired before the local execution budget.
+	JobExecutionFailureReason_JOB_EXECUTION_FAILURE_RUN_TIMEOUT JobExecutionFailureReason = 5
 )
 
 // Enum value maps for JobExecutionFailureReason.
@@ -372,6 +382,7 @@ var (
 		2: "JOB_EXECUTION_FAILURE_TIMEOUT",
 		3: "JOB_EXECUTION_FAILURE_CANCELLED",
 		4: "JOB_EXECUTION_FAILURE_EXECUTION_ERROR",
+		5: "JOB_EXECUTION_FAILURE_RUN_TIMEOUT",
 	}
 	JobExecutionFailureReason_value = map[string]int32{
 		"JOB_EXECUTION_FAILURE_REASON_UNSPECIFIED": 0,
@@ -379,6 +390,7 @@ var (
 		"JOB_EXECUTION_FAILURE_TIMEOUT":            2,
 		"JOB_EXECUTION_FAILURE_CANCELLED":          3,
 		"JOB_EXECUTION_FAILURE_EXECUTION_ERROR":    4,
+		"JOB_EXECUTION_FAILURE_RUN_TIMEOUT":        5,
 	}
 )
 
@@ -1080,8 +1092,10 @@ type JobSpecification struct {
 	Deadline *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=deadline,proto3" json:"deadline,omitempty"`
 	// When set, only the selected Runner process may accept this Job.
 	ExpectedInstanceId string `protobuf:"bytes,5,opt,name=expected_instance_id,json=expectedInstanceId,proto3" json:"expected_instance_id,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Identifies a run-wide deadline, for reporting the cause when it expires.
+	DeadlineIsRunTimeout bool `protobuf:"varint,6,opt,name=deadline_is_run_timeout,json=deadlineIsRunTimeout,proto3" json:"deadline_is_run_timeout,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *JobSpecification) Reset() {
@@ -1147,6 +1161,13 @@ func (x *JobSpecification) GetExpectedInstanceId() string {
 		return x.ExpectedInstanceId
 	}
 	return ""
+}
+
+func (x *JobSpecification) GetDeadlineIsRunTimeout() bool {
+	if x != nil {
+		return x.DeadlineIsRunTimeout
+	}
+	return false
 }
 
 type CancelJobRequest struct {
@@ -2032,7 +2053,7 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"r\n" +
 	"\rRunJobRequest\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\tR\x0fprotocolVersion\x126\n" +
-	"\x03job\x18\x02 \x01(\v2$.zeroyaml.runner.v1.JobSpecificationR\x03job\"\x96\x02\n" +
+	"\x03job\x18\x02 \x01(\v2$.zeroyaml.runner.v1.JobSpecificationR\x03job\"\xcd\x02\n" +
 	"\x10JobSpecification\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12A\n" +
 	"\n" +
@@ -2040,7 +2061,8 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"repository\x12>\n" +
 	"\texecution\x18\x03 \x01(\v2 .zeroyaml.runner.v1.JobExecutionR\texecution\x126\n" +
 	"\bdeadline\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x120\n" +
-	"\x14expected_instance_id\x18\x05 \x01(\tR\x12expectedInstanceId\"\x8f\x01\n" +
+	"\x14expected_instance_id\x18\x05 \x01(\tR\x12expectedInstanceId\x125\n" +
+	"\x17deadline_is_run_timeout\x18\x06 \x01(\bR\x14deadlineIsRunTimeout\"\x8f\x01\n" +
 	"\x10CancelJobRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1b\n" +
 	"\trunner_id\x18\x02 \x01(\tR\brunnerId\x12\x1f\n" +
@@ -2128,22 +2150,25 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"\rJobAcceptance\x12\x1e\n" +
 	"\x1aJOB_ACCEPTANCE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fJOB_ACCEPTED\x10\x01\x12\x10\n" +
-	"\fJOB_REJECTED\x10\x02*\x90\x01\n" +
+	"\fJOB_REJECTED\x10\x02*\xce\x01\n" +
 	"\x12JobRejectionReason\x12$\n" +
 	" JOB_REJECTION_REASON_UNSPECIFIED\x10\x00\x12.\n" +
 	"*JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION\x10\x01\x12$\n" +
-	" JOB_REJECTION_RUNNER_UNAVAILABLE\x10\x02*\x8a\x01\n" +
+	" JOB_REJECTION_RUNNER_UNAVAILABLE\x10\x02\x12\x1d\n" +
+	"\x19JOB_REJECTION_AT_CAPACITY\x10\x03\x12\x1d\n" +
+	"\x19JOB_REJECTION_QUARANTINED\x10\x04*\x8a\x01\n" +
 	"\x11JobExecutionState\x12#\n" +
 	"\x1fJOB_EXECUTION_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15JOB_EXECUTION_RUNNING\x10\x01\x12\x1b\n" +
 	"\x17JOB_EXECUTION_SUCCEEDED\x10\x02\x12\x18\n" +
-	"\x14JOB_EXECUTION_FAILED\x10\x03*\xe5\x01\n" +
+	"\x14JOB_EXECUTION_FAILED\x10\x03*\x8c\x02\n" +
 	"\x19JobExecutionFailureReason\x12,\n" +
 	"(JOB_EXECUTION_FAILURE_REASON_UNSPECIFIED\x10\x00\x12'\n" +
 	"#JOB_EXECUTION_FAILURE_NON_ZERO_EXIT\x10\x01\x12!\n" +
 	"\x1dJOB_EXECUTION_FAILURE_TIMEOUT\x10\x02\x12#\n" +
 	"\x1fJOB_EXECUTION_FAILURE_CANCELLED\x10\x03\x12)\n" +
-	"%JOB_EXECUTION_FAILURE_EXECUTION_ERROR\x10\x04*\xc4\x01\n" +
+	"%JOB_EXECUTION_FAILURE_EXECUTION_ERROR\x10\x04\x12%\n" +
+	"!JOB_EXECUTION_FAILURE_RUN_TIMEOUT\x10\x05*\xc4\x01\n" +
 	"\x15JobStatusReportResult\x12(\n" +
 	"$JOB_STATUS_REPORT_RESULT_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19JOB_STATUS_REPORT_APPLIED\x10\x01\x12\x1f\n" +

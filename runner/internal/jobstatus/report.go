@@ -42,6 +42,9 @@ const (
 	// time budget.
 	FailureTimeout FailureReason = "timeout"
 
+	// FailureRunTimeout identifies the dispatched run deadline as the cause.
+	FailureRunTimeout FailureReason = "run_timeout"
+
 	// FailureCancelled is an execution stopped before it finished, for example
 	// while the Runner was shutting down.
 	FailureCancelled FailureReason = "cancelled"
@@ -220,7 +223,7 @@ func (r Report) validateCompletion() error {
 
 func isKnownFailureReason(reason FailureReason) bool {
 	switch reason {
-	case FailureNonZeroExit, FailureTimeout, FailureCancelled, FailureExecutionError:
+	case FailureNonZeroExit, FailureTimeout, FailureRunTimeout, FailureCancelled, FailureExecutionError:
 		return true
 	default:
 		return false

@@ -131,6 +131,24 @@ class GrpcJobExecutionStatusServiceTest {
 	}
 
 	@Test
+	void preservesExplicitRunTimeoutCause() throws IOException {
+		var client = startService();
+		var job = queuedJob();
+		client.reportJobStatus(runningRequest(job.id()).build());
+
+		client.reportJobStatus(terminalRequest(job.id(), JobExecutionState.JOB_EXECUTION_FAILED)
+				.setResult(JobExecutionResult.newBuilder()
+						.setFailureReason(JobExecutionFailureReason.JOB_EXECUTION_FAILURE_RUN_TIMEOUT)
+						.setFailureMessage("The job exceeded its time budget")
+						.build())
+				.build());
+
+		var failure = job.failure().orElseThrow();
+		assertEquals("RUN_TIMEOUT", failure.code());
+		assertEquals(OptionalInt.empty(), failure.exit());
+	}
+
+	@Test
 	void answersARepeatedTerminalReportWithoutChangingTheJob() throws IOException {
 		var client = startService();
 		var job = queuedJob();

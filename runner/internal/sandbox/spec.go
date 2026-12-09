@@ -90,9 +90,10 @@ type Source struct {
 // invocation needs is explicit here, so the invocation is a pure function of
 // the Spec.
 type Spec struct {
-	JobID         string
-	Image         string
-	CheckoutImage string
+	DeadlineIsRunTimeout bool
+	JobID                string
+	Image                string
+	CheckoutImage        string
 
 	// Command is the exact argument vector; the first element is the
 	// executable. It is never interpreted by a shell.
@@ -133,14 +134,15 @@ func NewSpec(job *runnerv1.JobSpecification, settings Settings) (Spec, error) {
 	}
 
 	return Spec{
-		JobID:            job.GetJobId(),
-		Image:            settings.Image,
-		CheckoutImage:    settings.CheckoutImage,
-		Command:          append([]string(nil), command...),
-		WorkingDirectory: workingDirectory,
-		Source:           source,
-		Timeout:          settings.Timeout,
-		Limits:           settings.Limits,
+		JobID:                job.GetJobId(),
+		DeadlineIsRunTimeout: job.GetDeadlineIsRunTimeout(),
+		Image:                settings.Image,
+		CheckoutImage:        settings.CheckoutImage,
+		Command:              append([]string(nil), command...),
+		WorkingDirectory:     workingDirectory,
+		Source:               source,
+		Timeout:              settings.Timeout,
+		Limits:               settings.Limits,
 	}, nil
 }
 

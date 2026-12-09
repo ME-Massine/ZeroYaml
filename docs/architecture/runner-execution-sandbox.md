@@ -126,8 +126,11 @@ A failed container or volume removal produces an execution error with explicit
 incomplete-cleanup metadata. The Dispatcher retains the occupied slot and
 cancellation entry, closes admission, and reports the cleanup failure. The Runner
 requires operator recovery of the labelled resources and a process restart before
-accepting more work. Its heartbeat may still appear healthy, but dispatch is
-refused while admission is closed.
+accepting more work. Its heartbeat may still appear healthy. Dispatch returns the explicit
+QUARANTINED rejection so the Control Plane records the recovery requirement.
+After a failed create and failed removal, a successful daemon listing that
+confirms the named container is absent counts as completed cleanup. A failed
+listing leaves resource release unconfirmed.
 
 The Runner drives the Docker CLI with explicit argument vectors: `volume
 create` and `volume inspect` (the claim check), then for each container

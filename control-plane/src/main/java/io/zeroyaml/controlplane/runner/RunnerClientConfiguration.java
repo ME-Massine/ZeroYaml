@@ -2,7 +2,6 @@ package io.zeroyaml.controlplane.runner;
 
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -24,13 +23,13 @@ class RunnerClientConfiguration {
 
 	@Bean
 	RunnerClient runnerClient(ManagedChannel runnerManagedChannel, RunnerClientProperties properties,
-			@Value("${ZEROYAML_JOB_CANCELLATION_KEY:}") String cancellationKey) {
+			JobCancellationProperties cancellation) {
 		// Keep the generated stub behind the application-facing RunnerClient boundary.
 		return new GrpcRunnerClient(
 				runnerManagedChannel,
 				properties.getPingDeadline(),
 				properties.getDispatchDeadline(),
-				cancellationKey
+				cancellation.key()
 		);
 	}
 }

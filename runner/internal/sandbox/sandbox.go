@@ -93,7 +93,9 @@ var errCleanupIncomplete = errors.New("Docker resource cleanup incomplete")
 type Result struct {
 	// CleanupIncomplete requires operator recovery before this Runner admits more work.
 	CleanupIncomplete bool
-	Outcome           Outcome
+	// RunDeadlineExceeded records the first deadline cause before cleanup.
+	RunDeadlineExceeded bool
+	Outcome             Outcome
 
 	// ExitCode is the Job command's exit code. It is nil when the command did
 	// not run to completion, so an absent code is never mistaken for success.
@@ -176,7 +178,8 @@ func newSandbox(
 // Cancelling ctx stops the execution and yields OutcomeCancelled; exceeding
 // spec.Timeout yields OutcomeTimedOut.
 func (s *Sandbox) Run(ctx context.Context, spec Spec) Result {
-	runCtx, cancel := context.WithTimeout(ctx, spec.Timeout)
+	localTimeout := errors.New("local execution budget exceeded")
+	runCtx, cancel := context.WithTimeoutCause(ctx, spec.Timeout, localTimeout)
 	defer cancel()
 	executionID, err := s.newID()
 	if err != nil {
@@ -187,6 +190,8 @@ func (s *Sandbox) Run(ctx context.Context, spec Spec) Result {
 	output := &jobOutput{capture: joblogs.NewCapture(runCtx, spec.JobID, s.logs)}
 	result := s.run(ctx, runCtx, executionID, spec, output)
 	result.ExecutionID = executionID
+	result.RunDeadlineExceeded = result.Outcome == OutcomeTimedOut && spec.DeadlineIsRunTimeout &&
+		errors.Is(context.Cause(runCtx), context.DeadlineExceeded)
 	if output.started {
 		interrupted := result.Outcome == OutcomeCancelled || result.Outcome == OutcomeTimedOut || result.Outcome == OutcomeExecutionError
 		s.closeLog(ctx, output.capture, interrupted)
@@ -456,7 +461,19 @@ func (s *Sandbox) remove(ctx context.Context, executionID string, resource strin
 // failed before the daemon acted, so a failed removal here is expected and is
 // recorded at debug level rather than as a warning.
 func (s *Sandbox) removeAfterFailedCreate(ctx context.Context, executionID string, resource string, args ...string) error {
-	return s.removeResource(ctx, slog.LevelDebug, executionID, resource, args...)
+	err := s.removeResource(ctx, slog.LevelDebug, executionID, resource, args...)
+	if err == nil {
+		return nil
+	}
+	// A successful daemon listing proves absence without parsing localized CLI errors.
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
+	defer cancel()
+	name := args[len(args)-1]
+	found, checkErr := s.docker(checkCtx, "container", "ls", "--all", "--quiet", "--filter", "name=^/"+name+"$")
+	if checkErr == nil && strings.TrimSpace(found) == "" {
+		return nil
+	}
+	return err
 }
 
 func (s *Sandbox) removeResource(

@@ -15,6 +15,7 @@ import java.time.Instant;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
+import io.zeroyaml.controlplane.runner.JobCancellationProperties;
 import org.springframework.boot.web.server.Ssl;
 import org.springframework.boot.web.server.autoconfigure.ServerProperties;
 import org.springframework.boot.web.server.autoconfigure.ServerProperties.ForwardHeadersStrategy;
@@ -66,7 +67,7 @@ class PipelineRunControllerTest {
 	@Test
 	void requiresNativeTlsAtStartupWhenEnabled() {
 		assertThrows(IllegalStateException.class, () ->
-				new PipelineRunController(lifecycle, orchestrator, new ServerProperties(), TOKEN, KEY));
+				new PipelineRunController(lifecycle, orchestrator, new ServerProperties(), TOKEN, new JobCancellationProperties(KEY)));
 	}
 
 	private PipelineRunController controller() {
@@ -75,6 +76,6 @@ class PipelineRunControllerTest {
 		ssl.setEnabled(true);
 		server.setSsl(ssl);
 		server.setForwardHeadersStrategy(ForwardHeadersStrategy.NONE);
-		return new PipelineRunController(lifecycle, orchestrator, server, TOKEN, KEY);
+		return new PipelineRunController(lifecycle, orchestrator, server, TOKEN, new JobCancellationProperties(KEY));
 	}
 }

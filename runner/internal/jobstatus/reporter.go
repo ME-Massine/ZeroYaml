@@ -222,6 +222,8 @@ func failureReasonToProto(reason FailureReason) runnerv1.JobExecutionFailureReas
 	switch reason {
 	case FailureNonZeroExit:
 		return runnerv1.JobExecutionFailureReason_JOB_EXECUTION_FAILURE_NON_ZERO_EXIT
+	case FailureRunTimeout:
+		return runnerv1.JobExecutionFailureReason_JOB_EXECUTION_FAILURE_RUN_TIMEOUT
 	case FailureTimeout:
 		return runnerv1.JobExecutionFailureReason_JOB_EXECUTION_FAILURE_TIMEOUT
 	case FailureCancelled:

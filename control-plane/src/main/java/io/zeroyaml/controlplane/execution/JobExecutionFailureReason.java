@@ -12,6 +12,7 @@ public enum JobExecutionFailureReason {
 
 	/** The Runner stopped the execution because it exceeded its time budget. */
 	TIMEOUT,
+	RUN_TIMEOUT,
 
 	/** The execution was stopped before it finished, for example during Runner shutdown. */
 	CANCELLED,

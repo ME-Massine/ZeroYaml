@@ -10,6 +10,8 @@ public enum JobRejectionReason {
 
 	/** The Runner is not accepting work, so the Job may be dispatched elsewhere. */
 	RUNNER_UNAVAILABLE,
+	AT_CAPACITY,
+	QUARANTINED,
 
 	/**
 	 * The Runner reported a reason this Control Plane version does not know.

@@ -1,12 +1,14 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-09 (Phase 3: PR #290 requested changes)
+Last updated: 2026-12-09 (Phase 3: README banner documentation, PR #291)
 
 Current phase: 3
 
 Phase gate: work in a later phase is locked until the current phase parent issue and every issue labeled with the current phase are closed. Advance this value by one only after the gate is satisfied.
 
 ## Current state
+
+The README branding update (#292, PR #291) adds the supplied ZeroYAML banner to the repository landing page. This documentation-only change does not advance Phase 3 or change runtime behavior.
 
 Phase 1 — Foundation & Core Runtime is complete. Issue #33 and every child issue (#1-#15) are closed: the control-plane and runner foundations are bootstrapped, the shared runner gRPC contract is checked in, and the Control Plane can call `RunnerService.Ping` through a generated Java client. Runner startup configuration is externalized, so local and future deployment environments provide explicit endpoint, identity, and version settings. Runner shutdown drains in-flight RPCs within a bounded timeout and releases the listener instead of dropping work. The Control Plane hosts a `RunnerRegistrationService` gRPC server backed by an in-memory registry, and the Runner registers once at startup before serving; a Control Plane that is unreachable or that reports an identity conflict leaves the Runner status unavailable instead of silently reporting readiness. The registration service also exposes `Heartbeat`, reusing the `(runner_id, instance_id)` identity pair: a registered Runner sends a heartbeat at a configurable interval, and the Control Plane derives `HEALTHY` / `UNAVAILABLE` liveness for each registry entry from the elapsed time since its last acknowledged registration or heartbeat, with no background sweep or distributed failure detector. The core Job model and the `RunJob` gRPC contract are defined and the Runner handles `RunJob` dispatch (still rejecting every job with `JOB_REJECTION_RUNNER_UNAVAILABLE`, since execution is out of Phase 1 scope). Local infrastructure is available for development. CI/CD validates both services, requires progress updates on pull requests, protects `main` behind reviewed changes, and blocks pull requests for later phases.
 
@@ -189,10 +191,9 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 ## In progress
 
+- PR #290 second review fixes are local and unmerged. Capacity waits within the run deadline without charging the transient-failure budget. Quarantine has an explicit rejection reason. Failed-create cleanup accepts confirmed resource absence. Runner reports preserve the first timeout cause across cleanup and clock differences. Cancellation key validation is centralized per service, disabled cancellation is silent, and the README progress text from main is retained.
+- Local second-review verification passed with 649 Maven tests and no skips using ZEROYAML_E2E_TESTS=1, the Docker-enabled Go suite, go vet, and whitespace checks. The normalized three-way progress-file merge with upstream main is clean. Deploy the updated Runner before the Control Plane so capacity and quarantine reasons are understood. Branch integration and remote CI remain pending user publishing.
 - Implemented #171 locally for review. V5 persists run outcomes and stop requests, and the operator API can cancel active work over the authenticated Runner RPC. Per-Job and per-run deadlines bound execution and trigger sandbox cleanup. The Control Plane retries explicit Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after their deadline and cleanup grace. Issue #171 and Phase 3 parent #168 remain open.
-- PR #290 review fixes are local and unmerged. Failed Docker removal now propagates incomplete cleanup and quarantines Runner admission. Timeout classification checks the reported completion time against the run deadline. Added an HTTPS operator cancellation test using a real Runner and Docker resources, plus cleanup-failure and timeout-cause regression tests.
-- PR #290 local verification passed with 644 Maven tests and no skips using `ZEROYAML_E2E_TESTS=1`, the Go suite including Docker sandbox integration, and `git diff --check`. Failed cleanup requires labelled-resource recovery and Runner restart before admission resumes.
-- Local validation for #171 passed on Windows. Maven verify with `ZEROYAML_E2E_TESTS=1` ran 641 tests, including both Docker end-to-end tests. The Runner suite passed with and without Docker sandbox integration enabled, and `git diff --check` passed.
 
 ## Roadmap
 
@@ -213,7 +214,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Provide a read-only `ZEROYAML_GITHUB_API_TOKEN` wherever private repositories are connected. Without it, the Git Trees API answers `404` and no Jobs are created.
 - Carry the Job image in the `runner.v1` contract when image selection moves to the Job definition. #171 supplies an execution deadline.
 - Create the `zeroyaml.job-lifecycle.v1` topic with chosen partitions and retention in any environment other than local before enabling publication there.
-- Review #171 and verify deployment with matching cancellation keys and synchronized clocks. Close Phase 3 after #171 and parent #168 are closed.
+- Review #171 and verify deployment with matching cancellation keys. Close Phase 3 after #171 and parent #168 are closed.
 
 ## Risks and blockers
 

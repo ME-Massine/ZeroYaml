@@ -237,15 +237,15 @@ against a real Runner and Docker is the automated test of #31.
 | --- | --- | --- |
 | `zeroyaml.pipeline.job-timeout` | `10m` | Time from a dispatch claim through checkout and execution. Each definitive refusal can receive a new budget on its next dispatch. |
 | `zeroyaml.pipeline.run-timeout` | `1h` | Wall-clock budget from run creation. Includes waiting for dependencies, Runner capacity, and dispatch backoff. |
-| `zeroyaml.pipeline.max-dispatch-attempts` | `5` | Total dispatch attempts per Job, including the first. Allowed values are 1 through 10. |
+| `zeroyaml.pipeline.max-dispatch-attempts` | `5` | Charged dispatch attempts per Job, including the first. Capacity refusals are excluded. Allowed values are 1 through 10. |
 
 Both timeouts accept durations from `1s` through `24h`. The Runner enforces
 the earlier of its local timeout and the absolute Control Plane deadline, which
-is itself capped by the run deadline. Keep service clocks synchronized. Docker
+is itself capped by the run deadline. Absolute execution deadlines require synchronized clocks for accurate timing. The Runner reports which deadline fired, so outcome classification does not compare service timestamps. Docker
 cleanup has its own bounded budget. The periodic scan can settle an unconfirmed
 execution one minute after its transmitted deadline if the Runner cannot report.
 
-An explicit unavailable acknowledgment proves the Runner refused admission.
+A capacity acknowledgment clears the assignment without charging the dispatch retry budget. It waits for a free slot within the run deadline. A quarantined Runner returns an explicit non-retryable rejection, recorded as DISPATCH_QUARANTINED. An explicit unavailable acknowledgment proves the Runner refused admission.
 The Control Plane stores the attempt count, next eligible time, and final reason.
 Backoff starts at five seconds, doubles after each refusal, and caps at
 80 seconds. Redelivery and restart respect the same budget. A transport error

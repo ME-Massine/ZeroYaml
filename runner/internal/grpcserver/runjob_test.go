@@ -554,7 +554,7 @@ func TestRunJobMapsSubmitFailures(t *testing.T) {
 			name:       "at capacity",
 			err:        jobexecution.ErrAtCapacity,
 			wantCode:   codes.OK,
-			wantReason: runnerv1.JobRejectionReason_JOB_REJECTION_RUNNER_UNAVAILABLE,
+			wantReason: runnerv1.JobRejectionReason_JOB_REJECTION_AT_CAPACITY,
 		},
 		{
 			name:       "shutting down",

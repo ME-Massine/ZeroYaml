@@ -1,19 +1,19 @@
 package io.zeroyaml.controlplane.runner;
 
-import java.time.Duration;
-import java.time.Instant;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 import io.zeroyaml.contracts.runner.v1.CancelJobRequest;
-import java.util.Objects;
-import java.util.Optional;
-import java.util.concurrent.TimeUnit;
-
 import io.grpc.ManagedChannel;
 import io.grpc.StatusRuntimeException;
 import io.zeroyaml.contracts.runner.v1.GetInfoRequest;
@@ -58,9 +58,6 @@ public class GrpcRunnerClient implements RunnerClient {
 	private GrpcRunnerClient(RunnerServiceGrpc.RunnerServiceBlockingStub runnerService,
 			Duration pingDeadline, Duration dispatchDeadline, String key) {
 		this.cancellationKey = key.getBytes(StandardCharsets.UTF_8);
-		if (cancellationKey.length != 0 && cancellationKey.length < 32) {
-			throw new IllegalArgumentException("ZEROYAML_JOB_CANCELLATION_KEY must contain at least 32 bytes");
-		}
 		this.runnerService = Objects.requireNonNull(runnerService, "runnerService must not be null");
 		this.pingDeadline = requirePositive(pingDeadline, "pingDeadline");
 		this.dispatchDeadline = requirePositive(dispatchDeadline, "dispatchDeadline");
@@ -107,8 +104,14 @@ public class GrpcRunnerClient implements RunnerClient {
 
 	@Override
 	public JobDispatchResult dispatchJob(Job job, Instant deadline) {
+		return dispatchJob(job, deadline, false);
+	}
+
+	@Override
+	public JobDispatchResult dispatchJob(Job job, Instant deadline, boolean runDeadline) {
 		Objects.requireNonNull(job, "job must not be null");
-		var request = toRunJobRequest(job, deadline);
+		var original = toRunJobRequest(job, deadline);
+		var request = original.toBuilder().setJob(original.getJob().toBuilder().setDeadlineIsRunTimeout(runDeadline)).build();
 		try {
 			var response = runnerService
 					.withDeadlineAfter(dispatchDeadline.toNanos(), TimeUnit.NANOSECONDS)
@@ -125,6 +128,9 @@ public class GrpcRunnerClient implements RunnerClient {
 			);
 		}
 	}
+
+	@Override
+	public boolean cancellationEnabled() { return cancellationKey.length != 0; }
 
 	@Override
 	public boolean cancelJob(JobId job, RunnerAssignment runner) {
@@ -213,6 +219,8 @@ public class GrpcRunnerClient implements RunnerClient {
 		// this Control Plane version cannot interpret.
 		return switch (reason) {
 			case JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION -> JobRejectionReason.UNSUPPORTED_PROTOCOL_VERSION;
+			case JOB_REJECTION_AT_CAPACITY -> JobRejectionReason.AT_CAPACITY;
+			case JOB_REJECTION_QUARANTINED -> JobRejectionReason.QUARANTINED;
 			case JOB_REJECTION_RUNNER_UNAVAILABLE -> JobRejectionReason.RUNNER_UNAVAILABLE;
 			case JOB_REJECTION_REASON_UNSPECIFIED, UNRECOGNIZED -> JobRejectionReason.UNKNOWN;
 		};

@@ -155,6 +155,9 @@ class PipelineRunLifecycle {
 	}
 
 	private void signalCancellation(ActiveJob job) {
+		if (!runner.cancellationEnabled()) {
+			return;
+		}
 		try {
 			if (!runner.cancelJob(job.id(), job.assignment())) {
 				// A confirmed admission cannot still be on its way to the Runner.
@@ -193,7 +196,7 @@ class PipelineRunLifecycle {
 				runs.recordDispatch(id, new Dispatch(attempt, deadline, null, null, false));
 				log.info("Claimed dispatch attempt {} for job {} in pipeline run {} (deadline {})",
 						attempt, id.value(), run.id(), deadline);
-				return new TimedClaim<>(assignment, deadline);
+				return new TimedClaim<>(assignment, deadline, deadline.equals(runDeadline));
 			});
 		}).orElse(Optional.empty());
 	}
@@ -217,12 +220,17 @@ class PipelineRunLifecycle {
 				stop = StopReason.RUN_TIMEOUT;
 				runs.requestStop(run.id(), stop);
 			}
+			var capacity = "DISPATCH_AT_CAPACITY".equals(reason);
+			var chargedAttempts = capacity ? Math.max(0, dispatch.attempts() - 1) : dispatch.attempts();
 			var delay = Duration.ofSeconds(5L << Math.min(4, Math.max(0, dispatch.attempts() - 1)));
 			var retryAt = now.plus(delay);
-			if (retryable && dispatch.attempts() < policy.maxDispatchAttempts() && retryAt.isBefore(deadline)
+			if (capacity && retryAt.isAfter(deadline)) {
+				retryAt = deadline;
+			}
+			if (retryable && (capacity || dispatch.attempts() < policy.maxDispatchAttempts()) && (capacity || retryAt.isBefore(deadline))
 					&& stop == null) {
 				job.clearRejectedAssignment(assignment);
-				runs.recordDispatch(id, new Dispatch(dispatch.attempts(), null, retryAt, null, false));
+				runs.recordDispatch(id, new Dispatch(chargedAttempts, null, retryAt, null, false));
 				log.info("Job {} refused on dispatch attempt {}; next eligible at {}", id.value(), dispatch.attempts(), retryAt);
 				return false;
 			}
@@ -279,11 +287,7 @@ class PipelineRunLifecycle {
 					var id = step.reference().jobId();
 					if (step.status() == JobStatus.FAILED) {
 						var code = jobs.find(id).orElseThrow().failure().orElseThrow().code();
-						if ("TIMEOUT".equals(code) && jobs.find(id).orElseThrow().completedAt()
-                                .filter(time -> !time.isBefore(runDeadline(run))).isPresent()) {
-							failure = StopReason.RUN_TIMEOUT.name();
-							break;
-						}
+
 						if (failure == null) {
 							failure = code;
 						}
@@ -333,7 +337,11 @@ class PipelineRunLifecycle {
 
 	enum CancelResult { STOPPING, FINISHED }
 
-	record TimedClaim<T>(T assignment, Instant deadline) { }
+	record TimedClaim<T>(T assignment, Instant deadline, boolean runDeadline) {
+		TimedClaim(T assignment, Instant deadline) {
+			this(assignment, deadline, false);
+		}
+	}
 
 	private record ActiveJob(JobId id, RunnerAssignment assignment, boolean confirmed) { }
 

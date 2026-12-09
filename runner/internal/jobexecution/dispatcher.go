@@ -27,6 +27,9 @@ var (
 	// accepted and may be dispatched to another Runner.
 	ErrAtCapacity = errors.New("runner is already running its maximum number of concurrent jobs")
 
+	// ErrQuarantined means cleanup is unconfirmed and operator recovery is required.
+	ErrQuarantined = errors.New("runner requires recovery after incomplete cleanup")
+
 	// ErrClosed means the Runner is shutting down and accepts no new Jobs.
 	ErrClosed = errors.New("runner is shutting down and accepts no new jobs")
 
@@ -70,6 +73,7 @@ type Dispatcher struct {
 	// running.Wait, as sync.WaitGroup requires.
 	mu            sync.Mutex
 	closed        bool
+	quarantined   bool
 	running       sync.WaitGroup
 	cancellations map[string]context.CancelFunc
 }
@@ -110,6 +114,9 @@ func (d *Dispatcher) Submit(job *runnerv1.JobSpecification) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if d.quarantined {
+		return ErrQuarantined
+	}
 	if d.closed || d.lifetime.Err() != nil {
 		return ErrClosed
 	}
@@ -198,7 +205,7 @@ func (d *Dispatcher) execute(ctx context.Context, cancel context.CancelFunc, spe
 	if result.CleanupIncomplete {
 		// Keep the slot and cancellation entry quarantined. A terminal error
 		// describes incomplete cleanup without admitting replacement work.
-		d.closed = true
+		d.quarantined = true
 	} else {
 		delete(d.cancellations, spec.JobID)
 		<-d.slots
@@ -245,6 +252,9 @@ func terminalReport(jobID string, startedAt time.Time, completedAt time.Time, re
 	case sandbox.OutcomeFailed:
 		return jobstatus.Failed(jobID, startedAt, completedAt, result.ExitCode, jobstatus.FailureNonZeroExit, result.Message)
 	case sandbox.OutcomeTimedOut:
+		if result.RunDeadlineExceeded {
+			return jobstatus.Failed(jobID, startedAt, completedAt, nil, jobstatus.FailureRunTimeout, result.Message)
+		}
 		return jobstatus.Failed(jobID, startedAt, completedAt, nil, jobstatus.FailureTimeout, result.Message)
 	case sandbox.OutcomeCancelled:
 		return jobstatus.Failed(jobID, startedAt, completedAt, nil, jobstatus.FailureCancelled, result.Message)

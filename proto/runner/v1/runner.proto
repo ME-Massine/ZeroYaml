@@ -141,6 +141,8 @@ message JobSpecification {
   google.protobuf.Timestamp deadline = 4;
   // When set, only the selected Runner process may accept this Job.
   string expected_instance_id = 5;
+  // Identifies a run-wide deadline, for reporting the cause when it expires.
+  bool deadline_is_run_timeout = 6;
 }
 
 message CancelJobRequest {
@@ -234,6 +236,10 @@ enum JobRejectionReason {
   // The Runner is not accepting work, for example while starting or draining.
   // The Control Plane may dispatch the Job to another Runner.
   JOB_REJECTION_RUNNER_UNAVAILABLE = 2;
+  // Backpressure. Wait for capacity within the run deadline.
+  JOB_REJECTION_AT_CAPACITY = 3;
+  // Cleanup is unconfirmed. Operator recovery is required.
+  JOB_REJECTION_QUARANTINED = 4;
 }
 
 // ReportJobStatusRequest carries one observation made by the Runner process
@@ -331,6 +337,8 @@ enum JobExecutionFailureReason {
   // The Runner could not execute the Job at all, for example because the
   // workspace or the executor could not be prepared.
   JOB_EXECUTION_FAILURE_EXECUTION_ERROR = 4;
+  // The dispatched run deadline fired before the local execution budget.
+  JOB_EXECUTION_FAILURE_RUN_TIMEOUT = 5;
 }
 
 // JobStatusReportResult separates a report that advanced the Job from one the

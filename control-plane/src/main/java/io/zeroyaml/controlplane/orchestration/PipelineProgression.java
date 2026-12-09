@@ -275,7 +275,7 @@ class PipelineProgression {
 		var job = assigned.job();
 		JobDispatchResult result;
 		try {
-			result = runner.dispatchJob(job, timed.deadline());
+			result = runner.dispatchJob(job, timed.deadline(), timed.runDeadline());
 		}
 		catch (RunnerClientException ex) {
 			if (ex.getStatusCode() == Status.Code.INVALID_ARGUMENT || ex.getStatusCode() == Status.Code.FAILED_PRECONDITION) {
@@ -298,7 +298,7 @@ class PipelineProgression {
 
 		if (!result.isAccepted()) {
 			var rejection = result.rejection().orElseThrow();
-			var retryable = rejection == JobRejectionReason.RUNNER_UNAVAILABLE;
+			var retryable = rejection == JobRejectionReason.RUNNER_UNAVAILABLE || rejection == JobRejectionReason.AT_CAPACITY;
 			call.dispatchesHeld |= retryable;
 			return refuse(step, source, assigned.runner(), retryable, "DISPATCH_" + rejection);
 		}

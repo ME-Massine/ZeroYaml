@@ -68,8 +68,9 @@ func (s *Server) RunJob(
 //
 // A Runner without a verified Docker daemon reports accepting_work = false and
 // rejects every dispatch with JOB_REJECTION_RUNNER_UNAVAILABLE. So does a
-// Runner whose execution slots are all in use or that is shutting down, because
-// another Runner may take the Job. A Job this Runner cannot map to a container,
+// Runner that is shutting down. Occupied execution slots return AT_CAPACITY,
+// while unconfirmed cleanup returns QUARANTINED so the Control Plane can
+// distinguish backpressure from a recovery requirement. A Job this Runner cannot map to a container,
 // such as one with an unsupported repository scheme, is answered with
 // FAILED_PRECONDITION, since dispatching it again to the same Runner cannot
 // succeed.
@@ -135,7 +136,11 @@ func (s *Server) acknowledgeJob(ctx context.Context, req *runnerv1.RunJobRequest
 // repository location or the command.
 func (s *Server) answerSubmitFailure(jobID string, err error) (*runnerv1.RunJobResponse, error) {
 	switch {
-	case errors.Is(err, jobexecution.ErrAtCapacity), errors.Is(err, jobexecution.ErrClosed):
+	case errors.Is(err, jobexecution.ErrAtCapacity):
+		return s.rejectJob(jobID, runnerv1.JobRejectionReason_JOB_REJECTION_AT_CAPACITY, err.Error()), nil
+	case errors.Is(err, jobexecution.ErrQuarantined):
+		return s.rejectJob(jobID, runnerv1.JobRejectionReason_JOB_REJECTION_QUARANTINED, err.Error()), nil
+	case errors.Is(err, jobexecution.ErrClosed):
 		return s.rejectJob(jobID, runnerv1.JobRejectionReason_JOB_REJECTION_RUNNER_UNAVAILABLE, err.Error()), nil
 	case errors.Is(err, sandbox.ErrUnsupportedJob):
 		return nil, status.Error(codes.FailedPrecondition, err.Error())

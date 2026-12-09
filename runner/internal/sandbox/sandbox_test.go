@@ -688,3 +688,71 @@ func assertOption(t *testing.T, args []string, option string, value string) {
 
 	t.Errorf("args %v do not contain %s %s", args, option, value)
 }
+
+func TestTimeoutCauseSurvivesCleanupCrossingTheParentDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker := newFakeDocker()
+		docker.blockOnWait["job-id"] = true
+		sandbox := newTestSandbox(docker)
+		original := sandbox.docker
+		sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+			if args[0] == "rm" && args[len(args)-1] == "job-id" {
+				time.Sleep(3 * time.Second)
+			}
+			return original(ctx, args...)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		spec := testSpec()
+		spec.Timeout = time.Second
+		spec.DeadlineIsRunTimeout = true
+		result := sandbox.Run(ctx, spec)
+		if result.Outcome != OutcomeTimedOut || result.RunDeadlineExceeded {
+			t.Fatalf("local timeout was reclassified after cleanup: %+v", result)
+		}
+	})
+}
+
+func TestDispatchedRunDeadlineIsReportedExplicitly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker := newFakeDocker()
+		docker.blockOnWait["job-id"] = true
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		spec := testSpec()
+		spec.Timeout = time.Hour
+		spec.DeadlineIsRunTimeout = true
+		result := newTestSandbox(docker).Run(ctx, spec)
+		if result.Outcome != OutcomeTimedOut || !result.RunDeadlineExceeded {
+			t.Fatalf("dispatched run deadline cause lost: %+v", result)
+		}
+	})
+}
+
+func TestFailedCreateWithConfirmedAbsentContainerDoesNotQuarantine(t *testing.T) {
+	docker := newFakeDocker()
+	docker.failures["create zeroyaml-"+testExecutionID+"-job"] = errors.New("create failed")
+	docker.failures["rm zeroyaml-"+testExecutionID+"-job"] = errors.New("no such container")
+	result := newTestSandbox(docker).Run(context.Background(), testSpec())
+	if result.CleanupIncomplete {
+		t.Fatalf("confirmed absence was reported as incomplete cleanup: %+v", result)
+	}
+}
+
+func TestFailedCreateWithUnavailableDaemonStillQuarantines(t *testing.T) {
+	docker := newFakeDocker()
+	docker.failures["create zeroyaml-"+testExecutionID+"-job"] = errors.New("create failed")
+	docker.failures["rm zeroyaml-"+testExecutionID+"-job"] = errors.New("daemon unavailable")
+	sandbox := newTestSandbox(docker)
+	original := sandbox.docker
+	sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "container" {
+			return "", errors.New("daemon unavailable")
+		}
+		return original(ctx, args...)
+	}
+	result := sandbox.Run(context.Background(), testSpec())
+	if !result.CleanupIncomplete {
+		t.Fatal("unconfirmed absence released capacity")
+	}
+}

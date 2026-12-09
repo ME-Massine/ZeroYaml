@@ -19,6 +19,7 @@ language.
 | `job.execution.command` | Ordered argument list; the first element is the executable. |
 | `job.execution.working_directory` | Directory inside the checked-out repository in which the command runs. |
 | `job.deadline` | Optional absolute execution deadline. The earlier of this deadline and the Runner's local timeout applies. |
+| `job.deadline_is_run_timeout` | Identifies a deadline imposed by the run budget. RUN_TIMEOUT is reported only if it fires before the local budget. |
 | `job.expected_instance_id` | Optional process identity that must match the serving Runner. |
 
 The Control Plane owns scheduling and retry policy. The Runner rejects an
@@ -55,6 +56,9 @@ Failures are split by who must fix them:
   succeed.
 
 Current rejection reasons:
+
+- JOB_REJECTION_AT_CAPACITY waits within the run deadline without consuming the transient-failure retry budget.
+- JOB_REJECTION_QUARANTINED requires operator recovery and is returned as an explicit final dispatch failure.
 
 - `JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION`: the Runner does not implement
   the caller's protocol version, so it will not guess field meanings.

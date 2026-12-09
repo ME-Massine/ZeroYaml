@@ -478,7 +478,7 @@ func TestIncompleteCleanupQuarantinesRunnerCapacity(t *testing.T) {
 	if !dispatcher.Cancel("job-1") {
 		t.Fatal("incomplete cleanup lost its cancellation entry")
 	}
-	if err := dispatcher.Submit(newTestJob()); !errors.Is(err, ErrClosed) {
+	if err := dispatcher.Submit(newTestJob()); !errors.Is(err, ErrQuarantined) {
 		t.Fatalf("Submit = %v, want quarantined Runner", err)
 	}
 	if len(dispatcher.slots) != 1 {
