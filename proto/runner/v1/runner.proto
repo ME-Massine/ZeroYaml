@@ -95,6 +95,8 @@ message RegisterRunnerResponse {
 // reuses the registration identity pair instead of a new identity shape so
 // the Control Plane reconciles it against the same registry entry.
 message HeartbeatRequest {
+  // Omitted by older Runners. A false value closes dispatch selection.
+  optional bool accepting_work = 3;
   string runner_id = 1;
   string instance_id = 2;
 }
@@ -240,6 +242,8 @@ enum JobRejectionReason {
   JOB_REJECTION_AT_CAPACITY = 3;
   // Cleanup is unconfirmed. Operator recovery is required.
   JOB_REJECTION_QUARANTINED = 4;
+  // The execution deadline elapsed before admission, including the skew allowance.
+  JOB_REJECTION_DEADLINE_EXPIRED = 5;
 }
 
 // ReportJobStatusRequest carries one observation made by the Runner process

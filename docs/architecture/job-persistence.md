@@ -107,3 +107,13 @@ V4 database, including Flyway history, before running the V5 Control Plane. To
 roll back, stop the V5 Control Plane and restore the V4 backup into an empty
 database. Reconcile writes made after that backup before routing traffic to the
 restored service.
+
+
+## V6 historical outcomes and cancellation cooldown
+
+V6 backfills terminal run status and completion timestamps from terminal Jobs.
+Runs containing live Jobs remain open. It also adds a per-Job cancellation
+signal timestamp used for an atomic 30-second cooldown. This upgrade preserves
+the V5 checksum. Before upgrading, back up the database and drain pre-upgrade
+live work where possible. To roll back, stop the Control Plane and restore its
+pre-upgrade database backup, including Flyway history, then reconcile later writes.

@@ -250,6 +250,8 @@ const (
 	JobRejectionReason_JOB_REJECTION_AT_CAPACITY JobRejectionReason = 3
 	// Cleanup is unconfirmed. Operator recovery is required.
 	JobRejectionReason_JOB_REJECTION_QUARANTINED JobRejectionReason = 4
+	// The execution deadline elapsed before admission, including the skew allowance.
+	JobRejectionReason_JOB_REJECTION_DEADLINE_EXPIRED JobRejectionReason = 5
 )
 
 // Enum value maps for JobRejectionReason.
@@ -260,6 +262,7 @@ var (
 		2: "JOB_REJECTION_RUNNER_UNAVAILABLE",
 		3: "JOB_REJECTION_AT_CAPACITY",
 		4: "JOB_REJECTION_QUARANTINED",
+		5: "JOB_REJECTION_DEADLINE_EXPIRED",
 	}
 	JobRejectionReason_value = map[string]int32{
 		"JOB_REJECTION_REASON_UNSPECIFIED":           0,
@@ -267,6 +270,7 @@ var (
 		"JOB_REJECTION_RUNNER_UNAVAILABLE":           2,
 		"JOB_REJECTION_AT_CAPACITY":                  3,
 		"JOB_REJECTION_QUARANTINED":                  4,
+		"JOB_REJECTION_DEADLINE_EXPIRED":             5,
 	}
 )
 
@@ -917,9 +921,11 @@ func (x *RegisterRunnerResponse) GetMessage() string {
 // reuses the registration identity pair instead of a new identity shape so
 // the Control Plane reconciles it against the same registry entry.
 type HeartbeatRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunnerId      string                 `protobuf:"bytes,1,opt,name=runner_id,json=runnerId,proto3" json:"runner_id,omitempty"`
-	InstanceId    string                 `protobuf:"bytes,2,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Omitted by older Runners. A false value closes dispatch selection.
+	AcceptingWork *bool  `protobuf:"varint,3,opt,name=accepting_work,json=acceptingWork,proto3,oneof" json:"accepting_work,omitempty"`
+	RunnerId      string `protobuf:"bytes,1,opt,name=runner_id,json=runnerId,proto3" json:"runner_id,omitempty"`
+	InstanceId    string `protobuf:"bytes,2,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -952,6 +958,13 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
 	return file_runner_v1_runner_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *HeartbeatRequest) GetAcceptingWork() bool {
+	if x != nil && x.AcceptingWork != nil {
+		return *x.AcceptingWork
+	}
+	return false
 }
 
 func (x *HeartbeatRequest) GetRunnerId() string {
@@ -2043,11 +2056,13 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"\x16RegisterRunnerResponse\x12>\n" +
 	"\x06result\x18\x01 \x01(\x0e2&.zeroyaml.runner.v1.RegistrationResultR\x06result\x12'\n" +
 	"\x0fregistration_id\x18\x02 \x01(\tR\x0eregistrationId\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"P\n" +
-	"\x10HeartbeatRequest\x12\x1b\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\x8f\x01\n" +
+	"\x10HeartbeatRequest\x12*\n" +
+	"\x0eaccepting_work\x18\x03 \x01(\bH\x00R\racceptingWork\x88\x01\x01\x12\x1b\n" +
 	"\trunner_id\x18\x01 \x01(\tR\brunnerId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
-	"instanceId\"j\n" +
+	"instanceIdB\x11\n" +
+	"\x0f_accepting_work\"j\n" +
 	"\x11HeartbeatResponse\x12;\n" +
 	"\x06result\x18\x01 \x01(\x0e2#.zeroyaml.runner.v1.HeartbeatResultR\x06result\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"r\n" +
@@ -2150,13 +2165,14 @@ const file_runner_v1_runner_proto_rawDesc = "" +
 	"\rJobAcceptance\x12\x1e\n" +
 	"\x1aJOB_ACCEPTANCE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fJOB_ACCEPTED\x10\x01\x12\x10\n" +
-	"\fJOB_REJECTED\x10\x02*\xce\x01\n" +
+	"\fJOB_REJECTED\x10\x02*\xf2\x01\n" +
 	"\x12JobRejectionReason\x12$\n" +
 	" JOB_REJECTION_REASON_UNSPECIFIED\x10\x00\x12.\n" +
 	"*JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION\x10\x01\x12$\n" +
 	" JOB_REJECTION_RUNNER_UNAVAILABLE\x10\x02\x12\x1d\n" +
 	"\x19JOB_REJECTION_AT_CAPACITY\x10\x03\x12\x1d\n" +
-	"\x19JOB_REJECTION_QUARANTINED\x10\x04*\x8a\x01\n" +
+	"\x19JOB_REJECTION_QUARANTINED\x10\x04\x12\"\n" +
+	"\x1eJOB_REJECTION_DEADLINE_EXPIRED\x10\x05*\x8a\x01\n" +
 	"\x11JobExecutionState\x12#\n" +
 	"\x1fJOB_EXECUTION_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15JOB_EXECUTION_RUNNING\x10\x01\x12\x1b\n" +
@@ -2301,6 +2317,7 @@ func file_runner_v1_runner_proto_init() {
 	if File_runner_v1_runner_proto != nil {
 		return
 	}
+	file_runner_v1_runner_proto_msgTypes[5].OneofWrappers = []any{}
 	file_runner_v1_runner_proto_msgTypes[15].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

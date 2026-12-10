@@ -102,11 +102,16 @@ func (s *Server) acknowledgeJob(ctx context.Context, req *runnerv1.RunJobRequest
 		if err := deadline.CheckValid(); err != nil {
 			return nil, status.Error(codes.InvalidArgument, "job deadline is invalid")
 		}
-		if !deadline.AsTime().After(time.Now()) {
-			return nil, status.Error(codes.FailedPrecondition, "job execution deadline has expired")
+		if !deadline.AsTime().Add(jobexecution.DeadlineClockSkewAllowance).After(time.Now()) {
+			return s.rejectJob(req.GetJob().GetJobId(), runnerv1.JobRejectionReason_JOB_REJECTION_DEADLINE_EXPIRED,
+				"job execution deadline has expired"), nil
 		}
 	}
 
+	if s.identity.AcceptingWork && !s.identity.IsAcceptingWork() {
+		return s.rejectJob(req.GetJob().GetJobId(), runnerv1.JobRejectionReason_JOB_REJECTION_QUARANTINED,
+			"runner execution admission is closed"), nil
+	}
 	if !s.identity.AcceptingWork || s.jobs == nil {
 		return s.rejectJob(
 			req.GetJob().GetJobId(),

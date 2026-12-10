@@ -26,7 +26,7 @@ func ToProto(identity runneridentity.Identity) *runnerv1.RunnerInfo {
 			Labels:             capabilities.Labels,
 		},
 		Status:        statusToProto(identity.Status),
-		AcceptingWork: identity.AcceptingWork,
+		AcceptingWork: identity.IsAcceptingWork(),
 	}
 }
 

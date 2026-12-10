@@ -229,8 +229,13 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 		// execution's claim, so a same-named workspace of another execution is
 		// never deleted.
 		if claimant, inspectErr := s.workspaceClaimant(ctx, names); inspectErr != nil {
-			s.logger.DebugContext(ctx, "workspace volume not found after a failed create",
-				slog.String("execution_id", executionID), slog.String("error", inspectErr.Error()))
+			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
+			found, listErr := s.docker(checkCtx, "volume", "ls", "--quiet", "--filter", "name=^"+names.volume+"$")
+			cancel()
+			if listErr != nil || strings.TrimSpace(found) != "" {
+				return Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true,
+					Message: "workspace absence could not be confirmed after failed creation"}
+			}
 		} else if claimant == claim {
 			if cleanupErr := s.remove(ctx, executionID, "workspace volume", "volume", "rm", "--force", names.volume); cleanupErr != nil {
 				return Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true, Message: errCleanupIncomplete.Error()}
@@ -486,18 +491,29 @@ func (s *Sandbox) removeResource(
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
 	defer cancel()
 
-	if _, err := s.docker(cleanupCtx, args...); err != nil {
-		s.logger.LogAttrs(
-			ctx,
-			level,
-			"docker resource cleanup failed",
-			slog.String("execution_id", executionID),
-			slog.String("resource", resource),
-			slog.String("error", err.Error()),
-		)
-		return errCleanupIncomplete
+	// Removal is idempotent. Retry short daemon/resource-release races within
+	// one cleanup deadline, independent of execution cancellation.
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, lastErr = s.docker(cleanupCtx, args...); lastErr == nil {
+			return nil
+		}
+		if attempt < 2 {
+			timer := time.NewTimer(time.Duration(1<<attempt) * 100 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-cleanupCtx.Done():
+				timer.Stop()
+			}
+		}
+		if cleanupCtx.Err() != nil {
+			break
+		}
 	}
-	return nil
+	s.logger.LogAttrs(ctx, level, "docker resource cleanup failed",
+		slog.String("execution_id", executionID), slog.String("resource", resource),
+		slog.String("error", lastErr.Error()))
+	return errCleanupIncomplete
 }
 
 // workspaceClaimant reads the claim token of the execution's workspace volume.

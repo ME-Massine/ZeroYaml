@@ -30,18 +30,13 @@ public interface RunnerClient {
 	 */
 	JobDispatchResult dispatchJob(Job job);
 
-	/** Dispatches with a hard execution deadline, independent of the RPC deadline. */
-	default JobDispatchResult dispatchJob(Job job, Instant deadline) {
-		return dispatchJob(job);
-	}
-
-	/** Dispatches with the deadline scope needed to report an explicit timeout cause. */
+	/** Dispatches with an enforced execution deadline. Unsupported adapters fail before sending work. */
 	default JobDispatchResult dispatchJob(Job job, Instant deadline, boolean runDeadline) {
-		return dispatchJob(job, deadline);
+		throw new UnsupportedOperationException("Deadline-aware dispatch is unavailable");
 	}
 
 	/** Whether authenticated cancellation is configured. */
-	default boolean cancellationEnabled() { return true; }
+	default boolean cancellationEnabled() { return false; }
 
 	/** Signals cancellation on the assigned Runner and reports whether cleanup is still pending. */
 	default boolean cancelJob(JobId job, RunnerAssignment runner) {

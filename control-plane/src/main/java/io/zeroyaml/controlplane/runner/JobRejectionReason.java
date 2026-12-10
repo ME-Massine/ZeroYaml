@@ -10,8 +10,12 @@ public enum JobRejectionReason {
 
 	/** The Runner is not accepting work, so the Job may be dispatched elsewhere. */
 	RUNNER_UNAVAILABLE,
+	/** Transient slot backpressure. Wait within the run deadline without charging retries. */
 	AT_CAPACITY,
+	/** Cleanup is unconfirmed. Hold dispatch until readiness recovers or the run deadline expires. */
 	QUARANTINED,
+	/** The execution deadline expired before admission. Do not retry the Job. */
+	DEADLINE_EXPIRED,
 
 	/**
 	 * The Runner reported a reason this Control Plane version does not know.

@@ -99,11 +99,10 @@ public class GrpcRunnerClient implements RunnerClient {
 
 	@Override
 	public JobDispatchResult dispatchJob(Job job) {
-		return dispatchJob(job, null);
+		return dispatchJob(job, null, false);
 	}
 
-	@Override
-	public JobDispatchResult dispatchJob(Job job, Instant deadline) {
+	JobDispatchResult dispatchJob(Job job, Instant deadline) {
 		return dispatchJob(job, deadline, false);
 	}
 
@@ -220,6 +219,7 @@ public class GrpcRunnerClient implements RunnerClient {
 		return switch (reason) {
 			case JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION -> JobRejectionReason.UNSUPPORTED_PROTOCOL_VERSION;
 			case JOB_REJECTION_AT_CAPACITY -> JobRejectionReason.AT_CAPACITY;
+			case JOB_REJECTION_DEADLINE_EXPIRED -> JobRejectionReason.DEADLINE_EXPIRED;
 			case JOB_REJECTION_QUARANTINED -> JobRejectionReason.QUARANTINED;
 			case JOB_REJECTION_RUNNER_UNAVAILABLE -> JobRejectionReason.RUNNER_UNAVAILABLE;
 			case JOB_REJECTION_REASON_UNSPECIFIED, UNRECOGNIZED -> JobRejectionReason.UNKNOWN;

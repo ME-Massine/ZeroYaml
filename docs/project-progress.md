@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-09 (Phase 3: README banner documentation, PR #291)
+Last updated: 2026-12-10 (Phase 3: PR #290 third review fixes)
 
 Current phase: 3
 
@@ -191,8 +191,11 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 ## In progress
 
+- PR #290 third-review fixes are local and unmerged. Cleanup uses bounded retries before quarantine, and heartbeat/GetInfo expose admission readiness. Cancellation RPCs use a separate bounded executor and persisted cooldown. V6 backfills historical terminal runs. Expired dispatches and lost confirmed reports have explicit timeout reasons. Operator authentication precedes path parsing, and bearer schemes are case-insensitive.
+- Local third-review verification passed with 656 Maven tests and no skips using ZEROYAML_E2E_TESTS=1, Docker-enabled Go tests, go vet, protobuf regeneration comparison, and whitespace checks. Deploy the updated Runner before enabling the new Control Plane behavior. The five-second execution skew allowance and 30-second cancellation signal cooldown are documented.
+
+
 - PR #290 second review fixes are local and unmerged. Capacity waits within the run deadline without charging the transient-failure budget. Quarantine has an explicit rejection reason. Failed-create cleanup accepts confirmed resource absence. Runner reports preserve the first timeout cause across cleanup and clock differences. Cancellation key validation is centralized per service, disabled cancellation is silent, and the README progress text from main is retained.
-- Local second-review verification passed with 649 Maven tests and no skips using ZEROYAML_E2E_TESTS=1, the Docker-enabled Go suite, go vet, and whitespace checks. The normalized three-way progress-file merge with upstream main is clean. Deploy the updated Runner before the Control Plane so capacity and quarantine reasons are understood. Branch integration and remote CI remain pending user publishing.
 - Implemented #171 locally for review. V5 persists run outcomes and stop requests, and the operator API can cancel active work over the authenticated Runner RPC. Per-Job and per-run deadlines bound execution and trigger sandbox cleanup. The Control Plane retries explicit Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after their deadline and cleanup grace. Issue #171 and Phase 3 parent #168 remain open.
 
 ## Roadmap
@@ -226,7 +229,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Lifecycle events can be lost if a broker outage lasts longer than the 30 s delivery bound, if more than `queue-capacity` events are waiting, or if the Control Plane stops between commit and send. There is no transactional outbox. A consumer that needs guaranteed delivery needs a follow-up issue. Events for one Job can be queued out of order when two reports for it are reconciled concurrently. Consumers order them by lifecycle stage, as documented.
 - Queueing, cancellation, and skipping have no lifecycle event types. Orchestration queues and cancels Jobs (#30) and skips them (#170). Without `job.queued`, `job.cancelled`, or `job.skipped` events, a consumer cannot tell a cancelled or skipped step from one that is still waiting. Adding those types needs its own issue.
 - Rolling back the #170 V4 migration restores a pre-V4 backup, including Flyway history. Writes after the backup require separate reconciliation. See [V4 rollback](./architecture/job-persistence.md#roll-back-v4).
-- Since #170, several ready steps are dispatched at once to the single configured Runner endpoint. A Runner without enough free slots refuses the rest as unavailable, and those Jobs wait for the five-second retry scan, so a wide graph on a small Runner starts its steps in waves.
+- Ready steps run in waves on a small Runner. AT_CAPACITY and QUARANTINED hold dispatch within the run deadline without consuming transient-failure retries. Heartbeats carry live admission readiness.
 - An uncertain dispatch retains its assignment and can still accept a Runner report. #171 settles it after the execution deadline and cleanup grace. Broader dispatch recovery remains Phase 5 work (#210).
 - With #19 applied, the Control Plane needs a reachable PostgreSQL database at startup, because Flyway migrates before the service accepts traffic. Control Plane tests start a `postgres:16-alpine` container through Testcontainers, so `mvnw test` and `mvnw verify` need a running Docker daemon.
 - The #19 unique constraint covers `DISCONNECTED` connections, so a disconnected repository cannot be connected again yet. Reactivating or archiving the old row needs its own issue together with a reconnect flow.

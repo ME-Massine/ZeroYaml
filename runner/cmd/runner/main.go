@@ -95,13 +95,6 @@ func run() error {
 	// unavailable instead of failing later inside the sandbox.
 	identity.AcceptingWork = identity.Status == runneridentity.StatusReady && identity.Capabilities.DockerAvailable
 
-	// The heartbeat loop only starts once registration reported the Runner
-	// ready; a Runner the Control Plane never accepted has nothing to keep
-	// alive on the registry side. It stops on its own once ctx is cancelled.
-	if identity.Status == runneridentity.StatusReady {
-		go heartbeat.Run(ctx, cfg.ControlPlaneAddress, identity, cfg.HeartbeatInterval, cfg.HeartbeatTimeout, logger)
-	}
-
 	listener, err := net.Listen("tcp", cfg.GRPCAddress)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", cfg.GRPCAddress, err)
@@ -130,6 +123,14 @@ func run() error {
 		cfg.MaxConcurrentJobs,
 		logger,
 	)
+	identity.Admission = dispatcher.AcceptingWork
+	// The heartbeat loop only starts once registration reported the Runner
+	// ready; a Runner the Control Plane never accepted has nothing to keep
+	// alive on the registry side. It stops on its own once ctx is cancelled.
+	if identity.Status == runneridentity.StatusReady {
+		go heartbeat.Run(ctx, cfg.ControlPlaneAddress, identity, cfg.HeartbeatInterval, cfg.HeartbeatTimeout, logger)
+	}
+
 	shutdownBudget, endShutdownBudget := budgetAfterCancel(ctx, cfg.ShutdownTimeout)
 	defer endShutdownBudget()
 

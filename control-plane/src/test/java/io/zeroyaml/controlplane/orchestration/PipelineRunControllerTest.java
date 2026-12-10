@@ -70,6 +70,21 @@ class PipelineRunControllerTest {
 				new PipelineRunController(lifecycle, orchestrator, new ServerProperties(), TOKEN, new JobCancellationProperties(KEY)));
 	}
 
+	@Test
+	void disabledApiHidesMalformedIdsAndBearerSchemeIsCaseInsensitive() throws Exception {
+		var disabled = new PipelineRunController(lifecycle, orchestrator, new ServerProperties(), "",
+				new JobCancellationProperties(""));
+		var mvc = MockMvcBuilders.standaloneSetup(disabled).build();
+		mvc.perform(get("/api/v1/pipeline-runs/abc")).andExpect(status().isNotFound());
+		mvc.perform(post("/api/v1/pipeline-runs/abc/cancel")).andExpect(status().isNotFound());
+		var enabled = MockMvcBuilders.standaloneSetup(controller()).build();
+		enabled.perform(get("/api/v1/pipeline-runs/abc").secure(true)
+				.header(HttpHeaders.AUTHORIZATION, "bEaReR " + TOKEN)).andExpect(status().isBadRequest());
+		enabled.perform(get(PATH).secure(true).header(HttpHeaders.AUTHORIZATION, "bearer " + TOKEN))
+				.andExpect(status().isNotFound());
+		verify(lifecycle).find(42);
+	}
+
 	private PipelineRunController controller() {
 		var server = new ServerProperties();
 		var ssl = new Ssl();

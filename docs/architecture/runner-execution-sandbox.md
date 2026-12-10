@@ -122,12 +122,11 @@ checkout and typical builds need network access.
 
 ## Lifecycle and cleanup
 
-A failed container or volume removal produces an execution error with explicit
+Container and volume removal retry up to three times with 100 ms and 200 ms backoff inside one cleanup deadline. Exhausted removal produces an execution error with explicit
 incomplete-cleanup metadata. The Dispatcher retains the occupied slot and
 cancellation entry, closes admission, and reports the cleanup failure. The Runner
 requires operator recovery of the labelled resources and a process restart before
-accepting more work. Its heartbeat may still appear healthy. Dispatch returns the explicit
-QUARANTINED rejection so the Control Plane records the recovery requirement.
+accepting more work. GetInfo and heartbeat report accepting_work=false after quarantine so Runner selection skips it. A dispatch that races the heartbeat returns QUARANTINED and waits within the run deadline.
 After a failed create and failed removal, a successful daemon listing that
 confirms the named container is absent counts as completed cleanup. A failed
 listing leaves resource release unconfirmed.

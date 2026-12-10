@@ -35,6 +35,8 @@ type Identity struct {
 	Capabilities    Capabilities
 	Status          Status
 	AcceptingWork   bool
+	// Admission reports execution readiness after startup. It must be concurrency-safe.
+	Admission func() bool
 }
 
 // DefaultCapabilities reports the capabilities known without probing external
@@ -102,4 +104,9 @@ func newInstanceIDFrom(randomSource io.Reader) (string, error) {
 		value[8:10],
 		value[10:16],
 	), nil
+}
+
+// IsAcceptingWork combines startup readiness with current execution admission.
+func (i Identity) IsAcceptingWork() bool {
+	return i.AcceptingWork && (i.Admission == nil || i.Admission())
 }

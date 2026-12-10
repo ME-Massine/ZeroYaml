@@ -22,6 +22,9 @@ import (
 	"github.com/MohamedMBG/ZeroYaml/runner/internal/sandbox"
 )
 
+// DeadlineClockSkewAllowance permits a bounded clock difference at admission and execution.
+const DeadlineClockSkewAllowance = 5 * time.Second
+
 var (
 	// ErrAtCapacity means every execution slot is in use. The Job was not
 	// accepted and may be dispatched to another Runner.
@@ -104,7 +107,8 @@ func NewDispatcher(
 //
 // It returns without blocking. An error means the Job was not started: an
 // error wrapping sandbox.ErrUnsupportedJob names a Job this Runner cannot
-// execute, while ErrAtCapacity and ErrClosed describe Runner state.
+// execute, while ErrAtCapacity, ErrClosed and ErrQuarantined describe Runner state.
+// An active duplicate acknowledges the existing execution without starting another.
 func (d *Dispatcher) Submit(job *runnerv1.JobSpecification) error {
 	spec, err := sandbox.NewSpec(job, d.settings)
 	if err != nil {
@@ -134,7 +138,7 @@ func (d *Dispatcher) Submit(job *runnerv1.JobSpecification) error {
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if deadline := job.GetDeadline(); deadline != nil {
-		ctx, cancel = context.WithDeadline(d.lifetime, deadline.AsTime())
+		ctx, cancel = context.WithDeadline(d.lifetime, deadline.AsTime().Add(DeadlineClockSkewAllowance))
 	} else {
 		ctx, cancel = context.WithCancel(d.lifetime)
 	}
@@ -145,6 +149,13 @@ func (d *Dispatcher) Submit(job *runnerv1.JobSpecification) error {
 	go d.execute(ctx, cancel, spec)
 
 	return nil
+}
+
+// AcceptingWork reports readiness independently of transient slot occupancy.
+func (d *Dispatcher) AcceptingWork() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.closed && !d.quarantined && d.lifetime.Err() == nil
 }
 
 // Cancel signals the sandbox and reports whether it is still registered.

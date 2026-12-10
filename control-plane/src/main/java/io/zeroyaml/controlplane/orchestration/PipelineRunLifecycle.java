@@ -43,15 +43,24 @@ class PipelineRunLifecycle {
 	private final RunnerClient runner;
 	private final PipelineRunProperties policy;
 	private final Clock clock;
+	private final PipelineJobCancellation cancellations;
 	private long cursor;
 
+	/** Test seam for synchronous delivery while preserving production's bounded worker. */
 	PipelineRunLifecycle(PipelineRunStore runs, JobStore jobs, RunnerClient runner,
 			PipelineRunProperties policy, Clock clock) {
+		this(runs, jobs, runner, policy, clock, new PipelineJobCancellation(jobs, runner, clock, Runnable::run));
+	}
+
+	@org.springframework.beans.factory.annotation.Autowired
+	PipelineRunLifecycle(PipelineRunStore runs, JobStore jobs, RunnerClient runner,
+			PipelineRunProperties policy, Clock clock, PipelineJobCancellation cancellations) {
 		this.runs = runs;
 		this.jobs = jobs;
 		this.runner = runner;
 		this.policy = policy;
 		this.clock = clock;
+		this.cancellations = cancellations;
 	}
 
 	Optional<Run> find(long runId) {
@@ -149,30 +158,14 @@ class PipelineRunLifecycle {
 			job.fail(new JobFailure("JOB_TIMEOUT", "Job execution deadline and cleanup grace elapsed", null), completed);
 		} else {
 			job.cancel(completed);
-			runs.recordDispatch(job.id(), new Dispatch(dispatch.attempts(), dispatch.deadline(), null, "EXECUTION_UNCONFIRMED", dispatch.confirmed()));
+			runs.recordDispatch(job.id(), new Dispatch(dispatch.attempts(), dispatch.deadline(), null, dispatch.confirmed() ? "JOB_TIMEOUT" : "EXECUTION_UNCONFIRMED", dispatch.confirmed()));
 		}
 		log.warn("Settled job {} after its execution deadline and cleanup grace elapsed", job.id().value());
 	}
 
 	private void signalCancellation(ActiveJob job) {
-		if (!runner.cancellationEnabled()) {
-			return;
-		}
-		try {
-			if (!runner.cancelJob(job.id(), job.assignment())) {
-				// A confirmed admission cannot still be on its way to the Runner.
-				// If the sandbox is gone, a lost terminal report must not delay cancellation.
-				if (job.confirmed()) {
-					jobs.update(job.id(), current -> {
-						if (!current.status().isTerminal()) {
-							current.cancel(completionTime(current, clock.instant()));
-						}
-						return current.status();
-					});
-				}
-			}
-		} catch (RuntimeException exception) {
-			log.warn("Could not signal cancellation of job {} ({})", job.id().value(), exception.getClass().getSimpleName());
+		if (runner.cancellationEnabled() && runs.claimCancellation(job.id(), clock.instant())) {
+			cancellations.signal(job.id(), job.assignment(), job.confirmed());
 		}
 	}
 
@@ -220,7 +213,7 @@ class PipelineRunLifecycle {
 				stop = StopReason.RUN_TIMEOUT;
 				runs.requestStop(run.id(), stop);
 			}
-			var capacity = "DISPATCH_AT_CAPACITY".equals(reason);
+			var capacity = "DISPATCH_AT_CAPACITY".equals(reason) || "DISPATCH_QUARANTINED".equals(reason);
 			var chargedAttempts = capacity ? Math.max(0, dispatch.attempts() - 1) : dispatch.attempts();
 			var delay = Duration.ofSeconds(5L << Math.min(4, Math.max(0, dispatch.attempts() - 1)));
 			var retryAt = now.plus(delay);

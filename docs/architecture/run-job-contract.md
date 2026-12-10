@@ -23,7 +23,7 @@ language.
 | `job.expected_instance_id` | Optional process identity that must match the serving Runner. |
 
 The Control Plane owns scheduling and retry policy. The Runner rejects an
-expired deadline or an instance mismatch with `FAILED_PRECONDITION`.
+instance mismatch with `FAILED_PRECONDITION`. An expired deadline beyond the five-second skew allowance returns JOB_REJECTION_DEADLINE_EXPIRED and maps to an explicit timeout outcome.
 
 ## Response
 
@@ -58,7 +58,7 @@ Failures are split by who must fix them:
 Current rejection reasons:
 
 - JOB_REJECTION_AT_CAPACITY waits within the run deadline without consuming the transient-failure retry budget.
-- JOB_REJECTION_QUARANTINED requires operator recovery and is returned as an explicit final dispatch failure.
+- JOB_REJECTION_QUARANTINED requires operator recovery and holds dispatch until readiness recovers or the run deadline expires.
 
 - `JOB_REJECTION_UNSUPPORTED_PROTOCOL_VERSION`: the Runner does not implement
   the caller's protocol version, so it will not guess field meanings.

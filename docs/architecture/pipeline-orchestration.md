@@ -209,8 +209,8 @@ The Runner frees its concurrency slot before it sends the terminal report.
 Without that, dispatching the next step could be refused as busy by the
 execution that just finished. When several steps are ready at once and the
 Runner has fewer free slots, it refuses the first step beyond them as
-unavailable; that Job and the ready steps after it stay queued without an
-assignment and the five-second retry scan dispatches them as slots free up. See
+at capacity; that Job and later ready steps wait without an assignment.
+The open-run scan retries them as slots free up. See
 [Runner execution sandbox](./runner-execution-sandbox.md).
 
 ## First scenario
@@ -241,17 +241,17 @@ against a real Runner and Docker is the automated test of #31.
 
 Both timeouts accept durations from `1s` through `24h`. The Runner enforces
 the earlier of its local timeout and the absolute Control Plane deadline, which
-is itself capped by the run deadline. Absolute execution deadlines require synchronized clocks for accurate timing. The Runner reports which deadline fired, so outcome classification does not compare service timestamps. Docker
+is itself capped by the run deadline. The Runner allows five seconds of clock skew at admission and execution. A deadline expired beyond that allowance returns DEADLINE_EXPIRED and becomes JOB_TIMEOUT or RUN_TIMEOUT according to its scope. The Runner reports which deadline fired, so outcome classification does not compare service timestamps. Docker
 cleanup has its own bounded budget. The periodic scan can settle an unconfirmed
 execution one minute after its transmitted deadline if the Runner cannot report.
 
-A capacity acknowledgment clears the assignment without charging the dispatch retry budget. It waits for a free slot within the run deadline. A quarantined Runner returns an explicit non-retryable rejection, recorded as DISPATCH_QUARANTINED. An explicit unavailable acknowledgment proves the Runner refused admission.
+A capacity acknowledgment clears the assignment without charging the dispatch retry budget. It waits for a free slot within the run deadline. A quarantined Runner closes admission in GetInfo and its next heartbeat. Its explicit rejection holds dispatch without charging retries until readiness recovers or the run deadline expires. An explicit unavailable acknowledgment proves the Runner refused admission.
 The Control Plane stores the attempt count, next eligible time, and final reason.
 Backoff starts at five seconds, doubles after each refusal, and caps at
 80 seconds. Redelivery and restart respect the same budget. A transport error
 or malformed acknowledgment leaves the assignment in place. The Runner may
 have already executed the command, so the Control Plane waits for a report or
-settles the Job as `EXECUTION_UNCONFIRMED` after the deadline and cleanup grace.
+settles the Job after the deadline and cleanup grace. Unconfirmed dispatches use EXECUTION_UNCONFIRMED. Confirmed admissions use JOB_TIMEOUT.
 A completed command is never automatically repeated.
 
 Enable the operator API with a high-entropy `ZEROYAML_PIPELINE_OPERATOR_TOKEN`
@@ -269,8 +269,7 @@ all runs. Obtain the numeric run ID from the Control Plane's run log or the
   It returns `202` while stopping and `200` for an already terminal run.
   Poll the read endpoint for the terminal outcome.
 
-A stop request closes admission, cancels pending Jobs, and signals the assigned
-Runner processes. Active Jobs settle when their terminal reports arrive or the
+A stop request closes admission and cancels pending Jobs. A separate executor with two workers and a queue of 64 sends cancellation signals, with a persisted 30-second cooldown per Job. An unreachable Runner cannot block the pipeline worker. Queue overload is retried by a later scan. Active Jobs settle when their terminal reports arrive or the
 Runner confirms a previously admitted sandbox is gone. If the Runner is
 unreachable, its deadline still bounds execution and the scan settles the run
 after cleanup grace. Reports for Jobs that finished before the stop stay in

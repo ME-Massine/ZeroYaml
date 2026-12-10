@@ -130,10 +130,13 @@ final class OrchestrationTestDoubles {
 		}
 
 		@Override
-		public JobDispatchResult dispatchJob(Job job, Instant deadline) {
+		public JobDispatchResult dispatchJob(Job job, Instant deadline, boolean runDeadline) {
 			deadlines.add(deadline);
 			return dispatchJob(job);
 		}
+
+		@Override
+		public boolean cancellationEnabled() { return true; }
 
 		@Override
 		public boolean cancelJob(JobId job, RunnerAssignment runner) {

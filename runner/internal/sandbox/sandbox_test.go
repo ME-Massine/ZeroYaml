@@ -756,3 +756,47 @@ func TestFailedCreateWithUnavailableDaemonStillQuarantines(t *testing.T) {
 		t.Fatal("unconfirmed absence released capacity")
 	}
 }
+
+func TestTransientRemovalFailureRetainsSuccessfulExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, command := range []string{"volume rm", "rm job-id"} {
+			docker := newFakeDocker()
+			sandbox := newTestSandbox(docker)
+			original := sandbox.docker
+			attempts := 0
+			sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+				if summarize(args) == command {
+					attempts++
+					if attempts == 1 {
+						return "", errors.New("resource temporarily in use")
+					}
+				}
+				return original(ctx, args...)
+			}
+			result := sandbox.Run(context.Background(), testSpec())
+			if attempts != 2 || result.Outcome != OutcomeSucceeded || result.CleanupIncomplete {
+				t.Fatalf("transient %s removal: attempts=%d result=%+v", command, attempts, result)
+			}
+		}
+	})
+}
+
+func TestFailedVolumeCreateRequiresConfirmedAbsence(t *testing.T) {
+	for _, unreachable := range []bool{false, true} {
+		docker := newFakeDocker()
+		docker.failures["volume create"] = errors.New("create response lost")
+		docker.failures["volume inspect"] = errors.New("inspect unavailable")
+		sandbox := newTestSandbox(docker)
+		original := sandbox.docker
+		sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+			if unreachable && args[0] == "volume" && args[1] == "ls" {
+				return "", errors.New("daemon unavailable")
+			}
+			return original(ctx, args...)
+		}
+		result := sandbox.Run(context.Background(), testSpec())
+		if result.CleanupIncomplete != unreachable {
+			t.Fatalf("unreachable=%v result=%+v", unreachable, result)
+		}
+	}
+}

@@ -253,7 +253,7 @@ class PipelineProgression {
 		}
 	}
 
-	/** Queues a ready step without a Runner, which is the state the retry scan looks for. */
+	/** Queues a ready step without a Runner. The open-run scan reconciles it against its dependencies. */
 	private void hold(PipelineJobReference step) {
 		jobs.update(step.jobId(), job -> {
 			if (job.status() == JobStatus.CREATED) {
@@ -298,9 +298,12 @@ class PipelineProgression {
 
 		if (!result.isAccepted()) {
 			var rejection = result.rejection().orElseThrow();
-			var retryable = rejection == JobRejectionReason.RUNNER_UNAVAILABLE || rejection == JobRejectionReason.AT_CAPACITY;
+			var retryable = rejection == JobRejectionReason.RUNNER_UNAVAILABLE || rejection == JobRejectionReason.AT_CAPACITY
+					|| rejection == JobRejectionReason.QUARANTINED;
 			call.dispatchesHeld |= retryable;
-			return refuse(step, source, assigned.runner(), retryable, "DISPATCH_" + rejection);
+			var reason = rejection == JobRejectionReason.DEADLINE_EXPIRED
+					? (timed.runDeadline() ? "RUN_TIMEOUT" : "JOB_TIMEOUT") : "DISPATCH_" + rejection;
+			return refuse(step, source, assigned.runner(), retryable, reason);
 		}
 		if (!result.runnerAssignment().orElseThrow().equals(assigned.runner())) {
 			return refuse(step, source, assigned.runner(), false, "DISPATCH_RUNNER_MISMATCH");

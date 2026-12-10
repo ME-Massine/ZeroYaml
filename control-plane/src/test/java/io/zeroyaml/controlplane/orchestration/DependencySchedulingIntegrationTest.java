@@ -343,12 +343,15 @@ class DependencySchedulingIntegrationTest {
 	}
 
 	@Test
-	void quarantineHasAnExplicitFinalDispatchReason() {
+	void quarantineHoldsDispatchWithinTheRunDeadline() {
 		var id = createPipeline(step("build")).getFirst();
 		runner.answer = job -> JobDispatchResult.rejected(job.id(), JobRejectionReason.QUARANTINED, RUNNER, "cleanup pending");
 		progression.advance(PIPELINE, SOURCE);
-		assertEquals("DISPATCH_QUARANTINED", runs.find(runId()).orElseThrow().failureCode());
-		assertEquals(1, runs.dispatch(id).attempts());
+		assertEquals(JobStatus.QUEUED, status(id));
+		assertEquals(0, runs.dispatch(id).attempts());
+		currentTime = NOW.plusSeconds(180);
+		progression.retryQueued();
+		assertEquals("RUN_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
 	}
 
 	@Test
@@ -361,6 +364,37 @@ class DependencySchedulingIntegrationTest {
 		currentTime = NOW.plusSeconds(180);
 		progression.retryQueued();
 		assertEquals("RUN_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	@Test
+	void expiredAdmissionAndConfirmedLostReportsHaveTimeoutReasons() {
+		var id = createPipeline(step("build")).getFirst();
+		runner.answer = job -> JobDispatchResult.rejected(job.id(), JobRejectionReason.DEADLINE_EXPIRED, RUNNER, "expired");
+		progression.advance(PIPELINE, SOURCE);
+		assertEquals("JOB_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	@Test
+	void confirmedJobWithoutReportsEndsWithJobTimeout() {
+		var id = createPipeline(step("build")).getFirst();
+		progression.advance(PIPELINE, SOURCE);
+		currentTime = NOW.plusSeconds(90);
+		progression.retryQueued();
+		assertEquals("JOB_TIMEOUT", runs.find(runId()).orElseThrow().failureCode());
+	}
+
+	@Test
+	void cancellationSignalsHaveAPersistedCooldown() {
+		var id = createPipeline(step("build")).getFirst();
+		progression.advance(PIPELINE, SOURCE);
+		runner.onCancel = job -> true;
+		lifecycle.cancel(runId());
+		progression.retryQueued();
+		progression.retryQueued();
+		assertEquals(1, runner.cancellations.size());
+		currentTime = NOW.plusSeconds(30);
+		progression.retryQueued();
+		assertEquals(2, runner.cancellations.size());
 	}
 
 	private long runId() {

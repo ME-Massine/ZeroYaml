@@ -93,6 +93,15 @@ class PipelineRunStore {
 				.param("failure", dispatch.failureCode(), Types.VARCHAR).param("confirmed", dispatch.confirmed()).update();
 	}
 
+	boolean claimCancellation(JobId job, Instant now) {
+		return jdbc.sql("""
+				UPDATE job SET cancellation_signalled_at = :now
+				WHERE id = :id AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED', 'SKIPPED')
+				  AND (cancellation_signalled_at IS NULL OR cancellation_signalled_at <= :before)
+				""").param("id", job.value()).param("now", column(now))
+				.param("before", column(now.minusSeconds(30))).update() == 1;
+	}
+
 	void confirm(JobId job) {
 		jdbc.sql("UPDATE job SET dispatch_confirmed = TRUE WHERE id = :id AND execution_deadline IS NOT NULL")
 				.param("id", job.value()).update();

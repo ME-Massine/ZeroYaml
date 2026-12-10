@@ -67,6 +67,25 @@ class StepDependencyMigrationTest {
 	}
 
 	@Test
+	void v6ClosesTerminalHistoryAndLeavesLiveRunsOpen() {
+		var completed = insertRun("7c1f8f6e-1a5d-4c55-8f0f-6f1d2f3c4b5a");
+		var live = insertRun("9a3b7c2d-4e5f-4a1b-8c9d-0e1f2a3b4c5d");
+		var done = insertJob(completed, "done", 1, "00000000-0000-0000-0000-000000000001");
+		insertJob(live, "live", 1, "00000000-0000-0000-0000-000000000002");
+		flyway("5").migrate();
+		jdbc.sql("UPDATE " + SCHEMA + ".job SET status = 'SUCCEEDED', queued_at = created_at, started_at = created_at, "
+				+ "completed_at = created_at + interval '1 second', runner_id = 'r', runner_instance_id = 'i' WHERE id = :id")
+				.param("id", done).update();
+		flyway("6").migrate();
+		assertEquals("SUCCEEDED", jdbc.sql("SELECT status FROM " + SCHEMA + ".pipeline_run WHERE id = :id")
+				.param("id", completed).query(String.class).single());
+		assertEquals(true, jdbc.sql("SELECT completed_at IS NOT NULL FROM " + SCHEMA + ".pipeline_run WHERE id = :id")
+				.param("id", completed).query(Boolean.class).single());
+		assertEquals("PENDING", jdbc.sql("SELECT status FROM " + SCHEMA + ".pipeline_run WHERE id = :id")
+				.param("id", live).query(String.class).single());
+	}
+
+	@Test
 	void eachRecordedJobDependsOnExactlyTheJobsRecordedBeforeItInItsRun() {
 		var run = insertRun("7c1f8f6e-1a5d-4c55-8f0f-6f1d2f3c4b5a");
 		var otherRun = insertRun("9a3b7c2d-4e5f-4a1b-8c9d-0e1f2a3b4c5d");

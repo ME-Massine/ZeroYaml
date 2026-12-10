@@ -54,31 +54,39 @@ class PipelineRunController {
 	}
 
 	@GetMapping(PATH)
-	ResponseEntity<RunView> read(@PathVariable long id, HttpServletRequest request,
+	ResponseEntity<RunView> read(@PathVariable String id, HttpServletRequest request,
 			@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
 		var denied = denied(request, authorization);
 		if (denied != null) {
 			return denied;
 		}
-		return view(id, HttpStatus.OK);
+		var parsed = parseId(id);
+		return parsed == null ? ResponseEntity.badRequest().build() : view(parsed, HttpStatus.OK);
 	}
 
 	@PostMapping(PATH + "/cancel")
-	ResponseEntity<RunView> cancel(@PathVariable long id, HttpServletRequest request,
+	ResponseEntity<RunView> cancel(@PathVariable String id, HttpServletRequest request,
 			@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
 		var denied = denied(request, authorization);
 		if (denied != null) {
 			return denied;
 		}
-		var result = lifecycle.cancel(id);
+		var parsed = parseId(id);
+		if (parsed == null) { return ResponseEntity.badRequest().build(); }
+		var result = lifecycle.cancel(parsed);
 		if (result.isEmpty()) {
 			return ResponseEntity.notFound().build();
 		}
 		if (result.get() == CancelResult.STOPPING) {
-			lifecycle.find(id).ifPresent(run -> orchestrator.reconcileRun(run.pipeline(), run.source()));
-			return view(id, HttpStatus.ACCEPTED);
+			lifecycle.find(parsed).ifPresent(run -> orchestrator.reconcileRun(run.pipeline(), run.source()));
+			return view(parsed, HttpStatus.ACCEPTED);
 		}
-		return view(id, HttpStatus.OK);
+		return view(parsed, HttpStatus.OK);
+	}
+
+	private static Long parseId(String id) {
+		try { return Long.valueOf(id); }
+		catch (NumberFormatException exception) { return null; }
 	}
 
 	private ResponseEntity<RunView> view(long id, HttpStatus status) {
@@ -94,7 +102,7 @@ class PipelineRunController {
 		if (!request.isSecure()) {
 			return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
 		}
-		if (authorization == null || !authorization.startsWith(BEARER)
+		if (authorization == null || !authorization.regionMatches(true, 0, BEARER, 0, BEARER.length())
 				|| !MessageDigest.isEqual(tokenDigest, digest(authorization.substring(BEARER.length())))) {
 			return ResponseEntity.status(HttpStatus.UNAUTHORIZED).header(HttpHeaders.WWW_AUTHENTICATE, "Bearer").build();
 		}

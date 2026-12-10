@@ -36,6 +36,23 @@ class GrpcRunnerRegistrationServiceTest {
 	private ManagedChannel channel;
 	private Server server;
 
+	@Test
+	void heartbeatReadinessRemovesAQuarantinedRunnerFromSelection() throws IOException {
+		var registry = newRegistry();
+		registry.register(new io.zeroyaml.controlplane.runner.RunnerInfo("runner-live", "instance-live", "1", "runner.v1",
+				io.zeroyaml.controlplane.runner.RunnerState.READY, true,
+				new io.zeroyaml.controlplane.runner.RunnerCapabilities("linux", "amd64", true,
+						java.util.List.of(), java.util.Map.of())));
+		var client = startService(registry);
+		assertEquals(1, registry.availableRunners().size());
+		client.heartbeat(HeartbeatRequest.newBuilder().setRunnerId("runner-live").setInstanceId("instance-live")
+				.setAcceptingWork(false).build());
+		assertTrue(registry.availableRunners().isEmpty());
+		client.heartbeat(HeartbeatRequest.newBuilder().setRunnerId("runner-live").setInstanceId("instance-live")
+				.setAcceptingWork(true).build());
+		assertEquals(1, registry.availableRunners().size());
+	}
+
 	@AfterEach
 	void tearDown() {
 		if (channel != null) {

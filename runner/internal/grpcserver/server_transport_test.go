@@ -228,8 +228,9 @@ func TestRunJobRejectsAnExpiredDeadlineAndAnotherRunnerInstance(t *testing.T) {
 	request := newValidRunJobRequest()
 	request.Job.Deadline = timestamppb.New(time.Unix(1, 0))
 
-	if _, err := client.RunJob(testContext(t), request); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("expired deadline returned %v", err)
+	if response, err := client.RunJob(testContext(t), request); err != nil ||
+		response.GetRejectionReason() != runnerv1.JobRejectionReason_JOB_REJECTION_DEADLINE_EXPIRED {
+		t.Fatalf("expired deadline returned %v, %v", response, err)
 	}
 	request.Job.Deadline = timestamppb.New(time.Now().Add(time.Hour))
 	request.Job.ExpectedInstanceId = "another-instance"
@@ -463,4 +464,29 @@ func testContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 
 	return ctx
+}
+
+func TestGetInfoReportsClosedExecutionAdmission(t *testing.T) {
+	identity := newAcceptingTestIdentity(t)
+	identity.Admission = func() bool { return false }
+	connection, _ := startTestRunnerService(t, identity)
+	client := runnerv1.NewRunnerServiceClient(connection)
+	info, err := client.GetInfo(testContext(t), &runnerv1.GetInfoRequest{})
+	if err != nil || info.GetAcceptingWork() {
+		t.Fatalf("readiness = %v, %v", info, err)
+	}
+	response, err := client.RunJob(testContext(t), newValidRunJobRequest())
+	if err != nil || response.GetRejectionReason() != runnerv1.JobRejectionReason_JOB_REJECTION_QUARANTINED {
+		t.Fatalf("closed admission = %v, %v", response, err)
+	}
+}
+
+func TestRunJobAllowsBoundedDeadlineClockSkew(t *testing.T) {
+	connection, _ := startTestRunnerService(t, newAcceptingTestIdentity(t))
+	request := newValidRunJobRequest()
+	request.Job.Deadline = timestamppb.New(time.Now().Add(-time.Second))
+	response, err := runnerv1.NewRunnerServiceClient(connection).RunJob(testContext(t), request)
+	if err != nil || response.GetAcceptance() != runnerv1.JobAcceptance_JOB_ACCEPTED {
+		t.Fatalf("bounded skew returned %v, %v", response, err)
+	}
 }
