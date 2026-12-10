@@ -8,6 +8,8 @@ Phase gate: work in a later phase is locked until the current phase parent issue
 
 ## Current state
 
+Prepared a documentation-only README refresh describing the existing architecture, supported pipeline lifecycle, technology stack and local test entry points. No runtime or phase changes.
+
 The README branding update (#292, PR #291) adds the supplied ZeroYAML banner to the repository landing page. This documentation-only change does not advance Phase 3 or change runtime behavior.
 
 Phase 1 — Foundation & Core Runtime is complete. Issue #33 and every child issue (#1-#15) are closed: the control-plane and runner foundations are bootstrapped, the shared runner gRPC contract is checked in, and the Control Plane can call `RunnerService.Ping` through a generated Java client. Runner startup configuration is externalized, so local and future deployment environments provide explicit endpoint, identity, and version settings. Runner shutdown drains in-flight RPCs within a bounded timeout and releases the listener instead of dropping work. The Control Plane hosts a `RunnerRegistrationService` gRPC server backed by an in-memory registry, and the Runner registers once at startup before serving; a Control Plane that is unreachable or that reports an identity conflict leaves the Runner status unavailable instead of silently reporting readiness. The registration service also exposes `Heartbeat`, reusing the `(runner_id, instance_id)` identity pair: a registered Runner sends a heartbeat at a configurable interval, and the Control Plane derives `HEALTHY` / `UNAVAILABLE` liveness for each registry entry from the elapsed time since its last acknowledged registration or heartbeat, with no background sweep or distributed failure detector. The core Job model and the `RunJob` gRPC contract are defined and the Runner handles `RunJob` dispatch (still rejecting every job with `JOB_REJECTION_RUNNER_UNAVAILABLE`, since execution is out of Phase 1 scope). Local infrastructure is available for development. CI/CD validates both services, requires progress updates on pull requests, protects `main` behind reviewed changes, and blocks pull requests for later phases.
@@ -190,6 +192,9 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   - On Windows, `ZEROYAML_E2E_TESTS=1` with Control Plane `.\mvnw.cmd --batch-mode verify` passed 505 tests in an isolated source copy; Runner `go test ./...` also passed. The first image pull timed out, and the test passed after the checkout image was pulled. The fixture uses a simulated Maven wrapper and does not contact GitHub or download project dependencies.
 
 ## In progress
+
+- PR #290 local merge resolution retains the upstream README refresh together with pipeline-run documentation. The merge commit and publishing remain pending user action.
+
 
 - PR #290 third-review fixes are local and unmerged. Cleanup uses bounded retries before quarantine, and heartbeat/GetInfo expose admission readiness. Cancellation RPCs use a separate bounded executor and persisted cooldown. V6 backfills historical terminal runs. Expired dispatches and lost confirmed reports have explicit timeout reasons. Operator authentication precedes path parsing, and bearer schemes are case-insensitive.
 - Local third-review verification passed with 656 Maven tests and no skips using ZEROYAML_E2E_TESTS=1, Docker-enabled Go tests, go vet, protobuf regeneration comparison, and whitespace checks. Deploy the updated Runner before enabling the new Control Plane behavior. The five-second execution skew allowance and 30-second cancellation signal cooldown are documented.
