@@ -3,7 +3,6 @@ package io.zeroyaml.controlplane.orchestration;
 import java.time.Clock;
 import java.util.EnumMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -26,6 +25,7 @@ import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineSchedule.StepDecision;
 import io.zeroyaml.controlplane.execution.JobStore;
+import io.zeroyaml.controlplane.orchestration.PipelineRunLifecycle.TimedClaim;
 import io.zeroyaml.controlplane.execution.PipelineJobReference;
 import io.zeroyaml.controlplane.runner.JobDispatchResult;
 import io.zeroyaml.controlplane.runner.RunnerClient;
@@ -72,8 +72,7 @@ import io.zeroyaml.controlplane.scheduling.RunnerSelector;
  * <ul>
  *   <li>accepted by the assigned Runner process: nothing more; status reports
  *       drive the Job from here;</li>
- *   <li>rejected as unavailable: clear the assignment so a later call can retry,
- *       and send nothing more;</li>
+ *   <li>rejected as unavailable: use the persisted retry budget and hold later dispatches for this call;</li>
  *   <li>accepted by another process, otherwise rejected, or refused with
  *       {@code INVALID_ARGUMENT} or {@code FAILED_PRECONDITION}: the Job is
  *       cancelled with the reason logged, and the steps that depend on it are
@@ -104,50 +103,21 @@ class PipelineProgression {
 	private final RunnerSelector selector;
 	private final RunnerClient runner;
 	private final Clock clock;
-	private JobId retryCursor;
+	private final PipelineRunLifecycle lifecycle;
 
-	PipelineProgression(JobStore jobs, RunnerSelector selector, RunnerClient runner, Clock clock) {
+	PipelineProgression(JobStore jobs, RunnerSelector selector, RunnerClient runner, Clock clock,
+			PipelineRunLifecycle lifecycle) {
 		this.jobs = Objects.requireNonNull(jobs, "jobs must not be null");
 		this.selector = Objects.requireNonNull(selector, "selector must not be null");
 		this.runner = Objects.requireNonNull(runner, "runner must not be null");
 		this.clock = Objects.requireNonNull(clock, "clock must not be null");
+		this.lifecycle = Objects.requireNonNull(lifecycle, "lifecycle must not be null");
 	}
 
-	/**
-	 * Reconciles a bounded page of queued Jobs, including after a process restart.
-	 *
-	 * <p>Advancing a run already dispatches every ready step of it, so the page is
-	 * reduced to its distinct runs first and each run is advanced once. A Job left
-	 * queued by that attempt is retried by the next scan, not again in this one.</p>
-	 */
+	/** Reconciles one page of open runs, including after a process restart. */
 	void retryQueued() {
-		var pending = jobs.findQueuedUnassignedAfter(retryCursor);
-		if (pending.isEmpty() && retryCursor != null) {
-			// The previous page was the last one; start over now instead of losing a scan.
-			pending = jobs.findQueuedUnassignedAfter(null);
-		}
-		if (pending.isEmpty()) {
-			retryCursor = null;
-			return;
-		}
-		var runs = new LinkedHashSet<PipelineRun>();
-		for (var id : pending) {
-			try {
-				runOf(id).ifPresent(runs::add);
-			} catch (RuntimeException ex) {
-				log.error("Could not retry queued job {}", id.value(), ex);
-			}
-		}
 		var call = new AdvanceCall();
-		for (var run : runs) {
-			try {
-				advance(run.pipelineId(), run.source(), call);
-			} catch (RuntimeException ex) {
-				log.error("Could not retry queued jobs of pipeline {} at {}", run.pipelineId().value(),
-						run.source().revision(), ex);
-			}
-		}
-		retryCursor = pending.getLast();
+		lifecycle.scan((pipeline, source) -> advance(pipeline, source, call));
 	}
 
 	/** Advances the pipeline that the completed Job belongs to, if it belongs to one. */
@@ -181,10 +151,14 @@ class PipelineProgression {
 	}
 
 	private void advance(PipelineId pipelineId, RepositoryReference source, AdvanceCall call) {
+		if (!lifecycle.reconcile(pipelineId, source)) {
+			return;
+		}
 		var abandoned = true;
 		while (abandoned) {
 			abandoned = advanceOnce(pipelineId, source, call);
 		}
+		lifecycle.reconcile(pipelineId, source);
 	}
 
 	/** Returns true when a dispatch was abandoned, so the schedule must be computed again. */
@@ -224,7 +198,7 @@ class PipelineProgression {
 			switch (decisions.get(index)) {
 				case StepDecision.Ready ready -> {
 					if (call.attempted.add(step.jobId())) {
-						abandoned |= dispatchOrHold(steps.get(index), call);
+						abandoned |= dispatchOrHold(steps.get(index), source, call);
 					}
 				}
 				case StepDecision.Dispatched dispatched -> {
@@ -261,7 +235,7 @@ class PipelineProgression {
 	 *
 	 * @return true when the step was abandoned, so the schedule must be computed again
 	 */
-	private boolean dispatchOrHold(JobStore.PipelineStepStatus status, AdvanceCall call) {
+	private boolean dispatchOrHold(JobStore.PipelineStepStatus status, RepositoryReference source, AdvanceCall call) {
 		var step = status.reference();
 		try {
 			if (call.dispatchesHeld) {
@@ -270,7 +244,7 @@ class PipelineProgression {
 				}
 				return false;
 			}
-			return dispatch(step, call) == DispatchOutcome.ABANDONED;
+			return dispatch(step, source, call) == DispatchOutcome.ABANDONED;
 		}
 		catch (RuntimeException ex) {
 			log.error("Could not dispatch job {} (pipeline {} step {} '{}')", step.jobId().value(),
@@ -279,7 +253,7 @@ class PipelineProgression {
 		}
 	}
 
-	/** Queues a ready step without a Runner, which is the state the retry scan looks for. */
+	/** Queues a ready step without a Runner. The open-run scan reconciles it against its dependencies. */
 	private void hold(PipelineJobReference step) {
 		jobs.update(step.jobId(), job -> {
 			if (job.status() == JobStatus.CREATED) {
@@ -289,21 +263,23 @@ class PipelineProgression {
 		});
 	}
 
-	private DispatchOutcome dispatch(PipelineJobReference step, AdvanceCall call) {
-		var claim = jobs.update(step.jobId(), job -> claim(job, step)).orElseThrow();
-		if (!(claim instanceof Claim.Assigned assigned)) {
+	private DispatchOutcome dispatch(PipelineJobReference step, RepositoryReference source, AdvanceCall call) {
+		var claim = lifecycle.claim(step.pipelineId(), source, step.jobId(),
+				() -> jobs.update(step.jobId(), job -> claim(job, step)).orElseThrow());
+		if (claim.isEmpty()) {
 			return DispatchOutcome.HANDLED;
 		}
 
+		TimedClaim<Assigned> timed = claim.get();
+		var assigned = timed.assignment();
 		var job = assigned.job();
 		JobDispatchResult result;
 		try {
-			result = runner.dispatchJob(job);
+			result = runner.dispatchJob(job, timed.deadline(), timed.runDeadline());
 		}
 		catch (RunnerClientException ex) {
 			if (ex.getStatusCode() == Status.Code.INVALID_ARGUMENT || ex.getStatusCode() == Status.Code.FAILED_PRECONDITION) {
-				return abandon(step, "runner refused the job with " + ex.getStatusCode()
-						+ "; dispatching it again to this runner cannot succeed");
+				return refuse(step, source, assigned.runner(), false, "DISPATCH_" + ex.getStatusCode());
 			}
 			log.warn("Dispatch of job {} (pipeline {} step {}) to runner {} ended with {}; it stays queued and "
 							+ "assigned, because the runner may have started it",
@@ -321,68 +297,48 @@ class PipelineProgression {
 		}
 
 		if (!result.isAccepted()) {
-			if (result.rejection().orElseThrow() == JobRejectionReason.RUNNER_UNAVAILABLE) {
-				call.dispatchesHeld = true;
-				jobs.update(step.jobId(), current -> {
-					if (current.status() == JobStatus.QUEUED
-							&& current.runnerAssignment().filter(assigned.runner()::equals).isPresent()) {
-						current.clearRejectedAssignment(assigned.runner());
-					}
-					return current.status();
-				});
-				log.info("Job {} (pipeline {} step {} '{}') stays queued: runner {} is unavailable ({})",
-						job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
-						assigned.runner().runnerId(), result.message());
-				return DispatchOutcome.HANDLED;
-			}
-			return abandon(step, "runner rejected the dispatch: " + result.rejection().orElseThrow() + " (" + result.message() + ")");
+			var rejection = result.rejection().orElseThrow();
+			var retryable = rejection == JobRejectionReason.RUNNER_UNAVAILABLE || rejection == JobRejectionReason.AT_CAPACITY
+					|| rejection == JobRejectionReason.QUARANTINED;
+			call.dispatchesHeld |= retryable;
+			var reason = rejection == JobRejectionReason.DEADLINE_EXPIRED
+					? (timed.runDeadline() ? "RUN_TIMEOUT" : "JOB_TIMEOUT") : "DISPATCH_" + rejection;
+			return refuse(step, source, assigned.runner(), retryable, reason);
 		}
 		if (!result.runnerAssignment().orElseThrow().equals(assigned.runner())) {
-			// Only one Runner endpoint is configured. A different process answering
-			// means the selected Runner is not the one behind it, and that process's
-			// reports would be refused, so the Job cannot finish.
-			var answered = result.runnerAssignment().orElseThrow();
-			return abandon(step, "runner " + answered.runnerId() + " instance " + answered.instanceId()
-					+ " accepted the job, but it was assigned to runner " + assigned.runner().runnerId()
-					+ " instance " + assigned.runner().instanceId()
-					+ "; the configured zeroyaml.runner endpoint must reach the registered runner");
+			return refuse(step, source, assigned.runner(), false, "DISPATCH_RUNNER_MISMATCH");
 		}
+		lifecycle.confirm(job.id());
 		log.info("Dispatched job {} (pipeline {} step {} '{}') to runner {} instance {}",
 				job.id().value(), step.pipelineId().value(), step.position(), step.stepName(),
 				assigned.runner().runnerId(), assigned.runner().instanceId());
 		return DispatchOutcome.HANDLED;
 	}
 
-	private Claim claim(Job job, PipelineJobReference step) {
+	private Optional<Assigned> claim(Job job, PipelineJobReference step) {
 		if (job.status() == JobStatus.CREATED) {
 			job.queue(clock.instant());
 		}
 		if (job.status() != JobStatus.QUEUED || job.runnerAssignment().isPresent()) {
-			return new Claim.NotAssigned();
+			return Optional.empty();
 		}
 		return switch (selector.select(job)) {
 			case RunnerSelectionOutcome.Selected selected -> {
 				job.assign(selected.dispatch().runner());
-				yield new Claim.Assigned(job, selected.dispatch().runner());
+				yield Optional.of(new Assigned(job, selected.dispatch().runner()));
 			}
 			case RunnerSelectionOutcome.NoAvailableRunner blocked -> {
 				log.warn("Job {} (pipeline {} step {}) stays queued: {}",
 						job.id().value(), step.pipelineId().value(), step.position(), blocked.message());
-				yield new Claim.NotAssigned();
+				yield Optional.empty();
 			}
 		};
 	}
 
-	private DispatchOutcome abandon(PipelineJobReference step, String reason) {
-		log.warn("Job {} (pipeline {} step {} '{}') is cancelled: {}",
-				step.jobId().value(), step.pipelineId().value(), step.position(), step.stepName(), reason);
-		jobs.update(step.jobId(), job -> {
-			if (job.status() == JobStatus.QUEUED) {
-				job.cancel(clock.instant());
-			}
-			return job.status();
-		});
-		return DispatchOutcome.ABANDONED;
+	private DispatchOutcome refuse(PipelineJobReference step, RepositoryReference source, RunnerAssignment assigned,
+			boolean retryable, String reason) {
+		return lifecycle.refuse(step.pipelineId(), source, step.jobId(), assigned, retryable, reason)
+				? DispatchOutcome.ABANDONED : DispatchOutcome.HANDLED;
 	}
 
 	/**
@@ -466,10 +422,5 @@ class PipelineProgression {
 		ABANDONED
 	}
 
-	private sealed interface Claim {
-
-		record Assigned(Job job, RunnerAssignment runner) implements Claim { }
-
-		record NotAssigned() implements Claim { }
-	}
+	private record Assigned(Job job, RunnerAssignment runner) { }
 }

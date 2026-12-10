@@ -435,3 +435,14 @@ func TestLoadRejectsMalformedJobLogAddress(t *testing.T) {
 		})
 	}
 }
+
+func TestCancellationKeyValidation(t *testing.T) {
+	t.Setenv("ZEROYAML_JOB_CANCELLATION_KEY", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("short cancellation key was accepted")
+	}
+	t.Setenv("ZEROYAML_JOB_CANCELLATION_KEY", "")
+	if _, err := Load(); err != nil {
+		t.Fatalf("disabled cancellation: %v", err)
+	}
+}

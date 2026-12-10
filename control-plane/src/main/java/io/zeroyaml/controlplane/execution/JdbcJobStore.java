@@ -8,11 +8,13 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -67,6 +69,18 @@ class JdbcJobStore implements JobStore {
 	}
 
 	@Override
+	public void recordPlan(List<PipelineJob> plan, Consumer<PipelineJob> accepted) {
+		var created = transactions.execute(transaction -> {
+			var recorded = new ArrayList<PipelineJob>();
+			// The first step locks the run row through commit. A scanner cannot
+			// observe a partial plan or close the run during creation.
+			JobStore.super.recordPlan(plan, recorded::add);
+			return recorded;
+		});
+		Objects.requireNonNull(created).forEach(accepted);
+	}
+
+	@Override
 	public Job recordIfAbsent(PipelineJob pipelineJob) {
 		Objects.requireNonNull(pipelineJob, "pipelineJob must not be null");
 		var job = pipelineJob.job();
@@ -83,17 +97,23 @@ class JdbcJobStore implements JobStore {
 					.param("revision", source.revision())
 					.param("createdAt", toColumn(job.createdAt()))
 					.update();
-			long runId = jdbc.sql("""
-						SELECT id FROM pipeline_run
+			var run = jdbc.sql("""
+						SELECT id, completed_at IS NOT NULL OR stop_reason IS NOT NULL AS closed FROM pipeline_run
 						WHERE pipeline_id = :pipelineId AND repository_location = :location AND revision = :revision
+						FOR UPDATE
 						""")
 					.param("pipelineId", pipelineJob.pipelineId().value())
 					.param("location", source.location().toString())
 					.param("revision", source.revision())
-					.query(Long.class).single();
-			return record(job, runId, pipelineJob.stepName(), pipelineJob.position(), pipelineJob.dependsOn());
+					.query((row, number) -> new RunLink(row.getLong("id"), row.getBoolean("closed"))).single();
+			if (run.closed() && find(job.id()).isEmpty()) {
+				throw new InvalidExecutionPlanException("Cannot add steps to a stopping or completed run");
+			}
+			return record(job, run.id(), pipelineJob.stepName(), pipelineJob.position(), pipelineJob.dependsOn());
 		}), "transaction produced no result");
 	}
+
+	private record RunLink(long id, boolean closed) { }
 
 	private Job record(Job job, Long runId, String stepName, Integer position, List<JobId> dependencies) {
 		if (job.status() != JobStatus.CREATED) {

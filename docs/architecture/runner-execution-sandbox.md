@@ -43,10 +43,11 @@ Runner again cannot succeed.
 | Image | `ZEROYAML_RUNNER_JOB_IMAGE` (default `alpine:3.22`). |
 | Timeout | `ZEROYAML_RUNNER_JOB_TIMEOUT` (default `10m`), covering the checkout and the command. |
 
-The `runner.v1` contract does not carry an image or a timeout yet, so both are
-Runner configuration for now. They are operator settings, never
-repository-specific decisions made in Go. Carrying them in `JobExecution` is a
-separate, cross-service contract change.
+The Runner chooses the configured image and enforces its local timeout.
+`JobSpecification.deadline` can shorten execution further. That absolute
+deadline applies from admission, including checkout. An authenticated
+`CancelJob` scopes cancellation to the active Job and its owning process.
+Both paths use the sandbox's existing detached cleanup context.
 
 ## Workspace strategy
 
@@ -121,12 +122,21 @@ checkout and typical builds need network access.
 
 ## Lifecycle and cleanup
 
+Container and volume removal retry up to three times with 100 ms and 200 ms backoff inside one cleanup deadline. Exhausted removal produces an execution error with explicit
+incomplete-cleanup metadata. The Dispatcher retains the occupied slot and
+cancellation entry, closes admission, and reports the cleanup failure. The Runner
+requires operator recovery of the labelled resources and a process restart before
+accepting more work. GetInfo and heartbeat report accepting_work=false after quarantine so Runner selection skips it. A dispatch that races the heartbeat returns QUARANTINED and waits within the run deadline.
+After a failed create and failed removal, a successful daemon listing that
+confirms the named container is absent counts as completed cleanup. A failed
+listing leaves resource release unconfirmed.
+
 The Runner drives the Docker CLI with explicit argument vectors: `volume
 create` and `volume inspect` (the claim check), then for each container
 `create`, `start`, `wait`, and `rm --force`, and finally `volume rm --force`. Containers are removed explicitly rather than
 with `--rm`, so `docker wait` can always read the exit code first.
 
-Every resource is removed before the execution returns, whether the command
+Resource removal is attempted before the execution returns, whether the command
 succeeded, failed, timed out, or was cancelled. Removal runs with its own
 30-second context detached from the execution, so a cancelled or timed-out
 execution still cleans up. Every failed `create` is followed by a removal by
@@ -135,7 +145,8 @@ created: the daemon may have created the resource and then lost the response,
 for example when the CLI was interrupted during a slow image pull or the
 connection broke. That removal usually finds nothing, so its failure is logged
 at `DEBUG`; a failed removal of a resource that was created is logged at `WARN`
-with the execution ID. Neither ever changes the reported result. Leftovers can
+with the execution ID. A failed removal is reported as incomplete cleanup, including
+when a failed create left the resource state uncertain. Leftovers can
 be listed with:
 
 ```powershell

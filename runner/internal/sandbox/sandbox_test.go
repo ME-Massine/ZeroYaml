@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 )
@@ -255,6 +256,22 @@ func TestRunStopsAndCleansUpAfterTheTimeout(t *testing.T) {
 	docker.assertCleanedUp(t, "checkout-id", "job-id")
 }
 
+func TestRunStopsAndCleansUpAfterTheControlPlaneDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker := newFakeDocker()
+		docker.blockOnWait["job-id"] = true
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		result := newTestSandbox(docker).Run(ctx, testSpec())
+
+		if result.Outcome != OutcomeTimedOut {
+			t.Fatalf("Outcome = %s, want %s: %s", result.Outcome, OutcomeTimedOut, result.Message)
+		}
+		docker.assertCleanedUp(t, "checkout-id", "job-id")
+	})
+}
+
 func TestRunStopsAndCleansUpAfterCancellation(t *testing.T) {
 	docker := newFakeDocker()
 	docker.blockOnWait["job-id"] = true
@@ -423,14 +440,33 @@ func TestRunChecksTheWorkspaceClaimWithALiveContextAfterCancellation(t *testing.
 	docker.assertCleanedUp(t, "zeroyaml-"+testExecutionID+"-checkout")
 }
 
-func TestRunLogsAFailedCleanupWithoutChangingTheResult(t *testing.T) {
+func TestRunPropagatesIncompleteCleanup(t *testing.T) {
+	for _, resource := range []string{"volume rm", "rm job-id", "rm checkout-id"} {
+		t.Run(resource, func(t *testing.T) {
+			docker := newFakeDocker()
+			docker.failures[resource] = errors.New("removal failed")
+			result := newTestSandbox(docker).Run(context.Background(), testSpec())
+			if result.Outcome != OutcomeExecutionError || !result.CleanupIncomplete {
+				t.Fatalf("result = %+v, want incomplete cleanup", result)
+			}
+		})
+	}
+}
+
+func TestCancelledJobPropagatesFailedContainerRemoval(t *testing.T) {
 	docker := newFakeDocker()
-	docker.failures["volume rm"] = errors.New("docker volume: exit status 1: volume is in use")
-
-	result := newTestSandbox(docker).Run(context.Background(), testSpec())
-
-	if result.Outcome != OutcomeSucceeded {
-		t.Errorf("Outcome = %s, want %s despite the cleanup failure", result.Outcome, OutcomeSucceeded)
+	docker.failures["rm job-id"] = errors.New("Docker unavailable")
+	docker.blockOnWait["job-id"] = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	docker.onWait = func(id string) {
+		if id == "job-id" {
+			cancel()
+		}
+	}
+	result := newTestSandbox(docker).Run(ctx, testSpec())
+	if !result.CleanupIncomplete || result.Outcome != OutcomeExecutionError {
+		t.Fatalf("result = %+v, want explicit cleanup error", result)
 	}
 }
 
@@ -651,4 +687,116 @@ func assertOption(t *testing.T, args []string, option string, value string) {
 	}
 
 	t.Errorf("args %v do not contain %s %s", args, option, value)
+}
+
+func TestTimeoutCauseSurvivesCleanupCrossingTheParentDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker := newFakeDocker()
+		docker.blockOnWait["job-id"] = true
+		sandbox := newTestSandbox(docker)
+		original := sandbox.docker
+		sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+			if args[0] == "rm" && args[len(args)-1] == "job-id" {
+				time.Sleep(3 * time.Second)
+			}
+			return original(ctx, args...)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		spec := testSpec()
+		spec.Timeout = time.Second
+		spec.DeadlineIsRunTimeout = true
+		result := sandbox.Run(ctx, spec)
+		if result.Outcome != OutcomeTimedOut || result.RunDeadlineExceeded {
+			t.Fatalf("local timeout was reclassified after cleanup: %+v", result)
+		}
+	})
+}
+
+func TestDispatchedRunDeadlineIsReportedExplicitly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		docker := newFakeDocker()
+		docker.blockOnWait["job-id"] = true
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		spec := testSpec()
+		spec.Timeout = time.Hour
+		spec.DeadlineIsRunTimeout = true
+		result := newTestSandbox(docker).Run(ctx, spec)
+		if result.Outcome != OutcomeTimedOut || !result.RunDeadlineExceeded {
+			t.Fatalf("dispatched run deadline cause lost: %+v", result)
+		}
+	})
+}
+
+func TestFailedCreateWithConfirmedAbsentContainerDoesNotQuarantine(t *testing.T) {
+	docker := newFakeDocker()
+	docker.failures["create zeroyaml-"+testExecutionID+"-job"] = errors.New("create failed")
+	docker.failures["rm zeroyaml-"+testExecutionID+"-job"] = errors.New("no such container")
+	result := newTestSandbox(docker).Run(context.Background(), testSpec())
+	if result.CleanupIncomplete {
+		t.Fatalf("confirmed absence was reported as incomplete cleanup: %+v", result)
+	}
+}
+
+func TestFailedCreateWithUnavailableDaemonStillQuarantines(t *testing.T) {
+	docker := newFakeDocker()
+	docker.failures["create zeroyaml-"+testExecutionID+"-job"] = errors.New("create failed")
+	docker.failures["rm zeroyaml-"+testExecutionID+"-job"] = errors.New("daemon unavailable")
+	sandbox := newTestSandbox(docker)
+	original := sandbox.docker
+	sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "container" {
+			return "", errors.New("daemon unavailable")
+		}
+		return original(ctx, args...)
+	}
+	result := sandbox.Run(context.Background(), testSpec())
+	if !result.CleanupIncomplete {
+		t.Fatal("unconfirmed absence released capacity")
+	}
+}
+
+func TestTransientRemovalFailureRetainsSuccessfulExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, command := range []string{"volume rm", "rm job-id"} {
+			docker := newFakeDocker()
+			sandbox := newTestSandbox(docker)
+			original := sandbox.docker
+			attempts := 0
+			sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+				if summarize(args) == command {
+					attempts++
+					if attempts == 1 {
+						return "", errors.New("resource temporarily in use")
+					}
+				}
+				return original(ctx, args...)
+			}
+			result := sandbox.Run(context.Background(), testSpec())
+			if attempts != 2 || result.Outcome != OutcomeSucceeded || result.CleanupIncomplete {
+				t.Fatalf("transient %s removal: attempts=%d result=%+v", command, attempts, result)
+			}
+		}
+	})
+}
+
+func TestFailedVolumeCreateRequiresConfirmedAbsence(t *testing.T) {
+	for _, unreachable := range []bool{false, true} {
+		docker := newFakeDocker()
+		docker.failures["volume create"] = errors.New("create response lost")
+		docker.failures["volume inspect"] = errors.New("inspect unavailable")
+		sandbox := newTestSandbox(docker)
+		original := sandbox.docker
+		sandbox.docker = func(ctx context.Context, args ...string) (string, error) {
+			if unreachable && args[0] == "volume" && args[1] == "ls" {
+				return "", errors.New("daemon unavailable")
+			}
+			return original(ctx, args...)
+		}
+		result := sandbox.Run(context.Background(), testSpec())
+		if result.CleanupIncomplete != unreachable {
+			t.Fatalf("unreachable=%v result=%+v", unreachable, result)
+		}
+	}
 }

@@ -2,9 +2,12 @@ package grpcserver
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +21,7 @@ import (
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // The transport tests in this file drive the Runner through the generated gRPC
@@ -217,6 +221,73 @@ func TestRunJobOverGeneratedClientAcknowledgesAcceptance(t *testing.T) {
 	}
 }
 
+func TestRunJobRejectsAnExpiredDeadlineAndAnotherRunnerInstance(t *testing.T) {
+	identity := newAcceptingTestIdentity(t)
+	connection, _ := startTestRunnerService(t, identity)
+	client := runnerv1.NewRunnerServiceClient(connection)
+	request := newValidRunJobRequest()
+	request.Job.Deadline = timestamppb.New(time.Unix(1, 0))
+
+	if response, err := client.RunJob(testContext(t), request); err != nil ||
+		response.GetRejectionReason() != runnerv1.JobRejectionReason_JOB_REJECTION_DEADLINE_EXPIRED {
+		t.Fatalf("expired deadline returned %v, %v", response, err)
+	}
+	request.Job.Deadline = timestamppb.New(time.Now().Add(time.Hour))
+	request.Job.ExpectedInstanceId = "another-instance"
+	if _, err := client.RunJob(testContext(t), request); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("wrong instance returned %v", err)
+	}
+	request.Job.ExpectedInstanceId = identity.InstanceID
+	if result, err := client.RunJob(testContext(t), request); err != nil ||
+		result.GetAcceptance() != runnerv1.JobAcceptance_JOB_ACCEPTED {
+		t.Fatalf("valid deadline and instance returned %v, %v", result, err)
+	}
+}
+
+type cancellationSubmitter struct {
+	recordingJobSubmitter
+	cancellations atomic.Int64
+}
+
+func (s *cancellationSubmitter) Cancel(jobID string) bool {
+	if jobID != testJobID {
+		return false
+	}
+	s.cancellations.Add(1)
+	return true
+}
+
+func TestCancelJobOverGeneratedClientRequiresAuthenticationAndTargetIdentity(t *testing.T) {
+	identity := newAcceptingTestIdentity(t)
+	jobs := &cancellationSubmitter{}
+	key := strings.Repeat("a", 32)
+	connection, _ := startTestRunnerWithService(t, NewWithCancellation(identity, jobs, discardLogger(), key))
+	client := runnerv1.NewRunnerServiceClient(connection)
+	request := &runnerv1.CancelJobRequest{JobId: testJobID, RunnerId: identity.RunnerID, InstanceId: identity.InstanceID}
+
+	if _, err := client.CancelJob(testContext(t), request); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("unsigned cancellation returned %v", err)
+	}
+	sign := func() {
+		mac := hmac.New(sha256.New, []byte(key))
+		fmt.Fprintf(mac, "zeroyaml.cancel-job.v1%c%s%c%s%c%s", 0, request.JobId, 0, request.RunnerId, 0, request.InstanceId)
+		request.Authentication = mac.Sum(nil)
+	}
+	request.InstanceId = "another-instance"
+	sign()
+	if _, err := client.CancelJob(testContext(t), request); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("wrong instance cancellation returned %v", err)
+	}
+	request.InstanceId = identity.InstanceID
+	sign()
+	if result, err := client.CancelJob(testContext(t), request); err != nil || !result.GetActive() {
+		t.Fatalf("authenticated cancellation returned %v, %v", result, err)
+	}
+	if got := jobs.cancellations.Load(); got != 1 {
+		t.Fatalf("signalled cancellation %d times, want 1", got)
+	}
+}
+
 // TestRunJobOverGeneratedClientReportsAnUnavailableRunner shows that the
 // refusal of the current Runner, which has no execution service, reaches the
 // caller as an OK acknowledgment carrying the rejection reason.
@@ -338,9 +409,14 @@ func startTestRunnerService(
 	identity runneridentity.Identity,
 ) (*grpc.ClientConn, *recordingRunnerService) {
 	t.Helper()
+	return startTestRunnerWithService(t, New(identity, &recordingJobSubmitter{}, discardLogger()))
+}
+
+func startTestRunnerWithService(t *testing.T, implementation *Server) (*grpc.ClientConn, *recordingRunnerService) {
+	t.Helper()
 
 	listener := bufconn.Listen(transportBufferSize)
-	service := &recordingRunnerService{Server: New(identity, &recordingJobSubmitter{}, discardLogger())}
+	service := &recordingRunnerService{Server: implementation}
 
 	server := grpc.NewServer()
 	runnerv1.RegisterRunnerServiceServer(server, service)
@@ -388,4 +464,29 @@ func testContext(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 
 	return ctx
+}
+
+func TestGetInfoReportsClosedExecutionAdmission(t *testing.T) {
+	identity := newAcceptingTestIdentity(t)
+	identity.Admission = func() bool { return false }
+	connection, _ := startTestRunnerService(t, identity)
+	client := runnerv1.NewRunnerServiceClient(connection)
+	info, err := client.GetInfo(testContext(t), &runnerv1.GetInfoRequest{})
+	if err != nil || info.GetAcceptingWork() {
+		t.Fatalf("readiness = %v, %v", info, err)
+	}
+	response, err := client.RunJob(testContext(t), newValidRunJobRequest())
+	if err != nil || response.GetRejectionReason() != runnerv1.JobRejectionReason_JOB_REJECTION_QUARANTINED {
+		t.Fatalf("closed admission = %v, %v", response, err)
+	}
+}
+
+func TestRunJobAllowsBoundedDeadlineClockSkew(t *testing.T) {
+	connection, _ := startTestRunnerService(t, newAcceptingTestIdentity(t))
+	request := newValidRunJobRequest()
+	request.Job.Deadline = timestamppb.New(time.Now().Add(-time.Second))
+	response, err := runnerv1.NewRunnerServiceClient(connection).RunJob(testContext(t), request)
+	if err != nil || response.GetAcceptance() != runnerv1.JobAcceptance_JOB_ACCEPTED {
+		t.Fatalf("bounded skew returned %v, %v", response, err)
+	}
 }

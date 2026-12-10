@@ -1,6 +1,7 @@
 package io.zeroyaml.controlplane.orchestration;
 
 import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RUNNER;
+import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.progression;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -87,7 +88,7 @@ class PipelineOrchestratorTest {
 			identity -> Optional.ofNullable(connections.get(identity)),
 			source,
 			ExecutionTestSupport.jobCreation(jobs, clock),
-			new PipelineProgression(jobs, selector, runner, clock),
+			progression(jobs, selector, runner, clock),
 			worker);
 	private final JobExecutionStatusRecorder recorder =
 			ExecutionTestSupport.statusRecorder(jobs, orchestrator);
@@ -225,7 +226,7 @@ class PipelineOrchestratorTest {
 		var retryClock = mock(Clock.class);
 		when(retryClock.instant()).thenReturn(NOW);
 		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
-				ExecutionTestSupport.jobCreation(jobs, clock), new PipelineProgression(jobs, selector, runner, clock),
+				ExecutionTestSupport.jobCreation(jobs, clock), progression(jobs, selector, runner, clock),
 				worker, retryClock);
 
 		retrying.handle(push("delivery-rate"));
@@ -254,7 +255,7 @@ class PipelineOrchestratorTest {
 				.thenReturn(new RepositorySnapshot(Set.of("pom.xml")));
 		var retryClock = mock(Clock.class);
 		when(retryClock.instant()).thenReturn(NOW);
-		var progression = spy(new PipelineProgression(jobs, selector, runner, clock));
+		var progression = spy(progression(jobs, selector, runner, clock));
 		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), retrySource,
 				ExecutionTestSupport.jobCreation(jobs, clock), progression, worker, retryClock);
 		retrying.handle(push("delivery-malformed-source"));
@@ -291,7 +292,7 @@ class PipelineOrchestratorTest {
 		var retryClock = mock(Clock.class);
 		when(retryClock.instant()).thenReturn(NOW);
 		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
-				ExecutionTestSupport.jobCreation(jobs, clock), new PipelineProgression(jobs, selector, runner, clock),
+				ExecutionTestSupport.jobCreation(jobs, clock), progression(jobs, selector, runner, clock),
 				worker, retryClock);
 		retrying.handle(push("delivery-rate"));
 		when(retryClock.instant()).thenReturn(NOW.plusSeconds(60));
@@ -316,7 +317,7 @@ class PipelineOrchestratorTest {
 		var executor = mock(ExecutorService.class);
 		var draining = new PipelineOrchestrator(identity -> Optional.empty(), source,
 				ExecutionTestSupport.jobCreation(jobs, clock),
-				new PipelineProgression(jobs, selector, runner, clock), executor);
+				progression(jobs, selector, runner, clock), executor);
 
 		draining.shutdown();
 

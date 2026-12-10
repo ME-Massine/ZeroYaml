@@ -20,7 +20,7 @@ class PipelineStatusTest {
 
 	/** Execution model v1 transition table, written out independently of the implementation. */
 	private static final Map<PipelineStatus, Set<PipelineStatus>> ALLOWED = Map.of(
-			PENDING, Set.of(RUNNING, CANCELLED),
+			PENDING, Set.of(RUNNING, FAILED, CANCELLED),
 			RUNNING, Set.of(SUCCEEDED, FAILED, CANCELLED),
 			SUCCEEDED, Set.of(),
 			FAILED, Set.of(),

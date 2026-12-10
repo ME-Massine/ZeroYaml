@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 
 import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.pipeline.Pipeline;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineJob;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineJobTranslator;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
 import io.zeroyaml.controlplane.events.JobLifecycleEvent;
@@ -102,19 +103,14 @@ public class PipelineJobCreationService {
 		var legacyPositions = existing.stream().filter(JobStore.PipelineStepStatus::legacyStepOrder)
 				.collect(Collectors.toMap(step -> step.reference().jobId(), step -> step.reference().position()));
 		var planned = translator.translate(pipeline, clock.instant(), recordedDependencies, legacyPositions);
-		var recorded = new ArrayList<PipelineJobReference>(planned.size());
-		var createdCount = 0;
-		for (var pipelineJob : planned) {
-			var job = jobs.recordIfAbsent(pipelineJob);
-			if (job == pipelineJob.job()) {
-				createdCount++;
-				events.publish(JobLifecycleEvent.accepted(pipelineJob));
-			}
-			recorded.add(new PipelineJobReference(
-					pipelineJob.pipelineId(), pipelineJob.position(), pipelineJob.stepName(), job.id()));
-		}
-
-		var creation = new PipelineJobCreation(pipeline.id(), recorded, createdCount);
+		var created = new ArrayList<PipelineJob>();
+		jobs.recordPlan(planned, step -> {
+			created.add(step);
+			events.publish(JobLifecycleEvent.accepted(step));
+		});
+		var references = planned.stream().map(step -> new PipelineJobReference(
+				step.pipelineId(), step.position(), step.stepName(), step.job().id())).toList();
+		var creation = new PipelineJobCreation(pipeline.id(), references, created.size());
 		logCreation(pipeline, creation);
 		return creation;
 	}

@@ -24,6 +24,7 @@ import io.zeroyaml.controlplane.connection.RepositoryConnectionLookup;
 import io.zeroyaml.controlplane.domain.event.RepositoryPushEvent;
 import io.zeroyaml.controlplane.domain.job.JobId;
 import io.zeroyaml.controlplane.domain.job.RepositoryReference;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.inference.PipelineInference;
 import io.zeroyaml.controlplane.domain.pipeline.inference.PipelineInferrer;
 import io.zeroyaml.controlplane.domain.pipeline.inference.RepositorySnapshot;
@@ -126,6 +127,15 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 			log.error("The steps after job {} were not scheduled because pipeline work is {}; "
 					+ "redeliver the push to resume the pipeline", jobId.value(),
 					worker.isShutdown() ? "shutting down" : "at capacity");
+		}
+	}
+
+	/** Queues prompt reconciliation. The scheduled scan recovers a missed notification. */
+	void reconcileRun(PipelineId pipelineId, RepositoryReference source) {
+		try {
+			worker.execute(() -> runLogged("run " + pipelineId.value(), () -> progression.advance(pipelineId, source)));
+		} catch (RejectedExecutionException ex) {
+			log.debug("Pipeline {} stop request will be reconciled by the scheduled scan", pipelineId.value());
 		}
 	}
 

@@ -83,6 +83,11 @@ class InMemoryRunnerRegistry implements RunnerRegistry {
 
 	@Override
 	public HeartbeatOutcome heartbeat(String runnerId, String instanceId) {
+		return heartbeat(runnerId, instanceId, null);
+	}
+
+	@Override
+	public HeartbeatOutcome heartbeat(String runnerId, String instanceId, Boolean acceptingWork) {
 		Objects.requireNonNull(runnerId, "runnerId must not be null");
 		Objects.requireNonNull(instanceId, "instanceId must not be null");
 
@@ -98,7 +103,13 @@ class InMemoryRunnerRegistry implements RunnerRegistry {
 			}
 
 			outcome.set(new HeartbeatOutcome(HeartbeatDecision.ACKNOWLEDGED, "Runner " + id + " heartbeat acknowledged"));
-			return existing.seenAt(now);
+			var info = existing.runner();
+			if (acceptingWork != null) {
+				info = new RunnerInfo(info.runnerId(), info.instanceId(), info.runnerVersion(), info.protocolVersion(),
+						info.state(), acceptingWork, info.capabilities());
+			}
+			return new RegisteredRunner(existing.registrationId(), info, existing.registeredAt(), now,
+					acceptingWork != null || existing.admissionReported());
 		});
 
 		if (outcome.get() == null) {
@@ -130,6 +141,7 @@ class InMemoryRunnerRegistry implements RunnerRegistry {
 		return runnersByRunnerId.values().stream()
 				.filter(registered -> livenessAt(registered, now) == RunnerLiveness.HEALTHY)
 				.filter(registered -> registered.runner().capabilities().dockerAvailable())
+				.filter(registered -> !registered.admissionReported() || registered.runner().acceptingWork())
 				.toList();
 	}
 

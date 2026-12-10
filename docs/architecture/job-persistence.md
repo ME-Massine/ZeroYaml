@@ -91,3 +91,29 @@ dependency graphs, so they are not reconstructed from historical rows.
 
 The restored database contains writes through the pre-upgrade backup. Recovery
 of later writes from the retained backup requires a separate reconciliation.
+
+## V5 run lifecycle
+
+V5 stores run status, stop reason, final failure code, and completion time.
+Dispatch attempt count, deadline, next eligible retry time, and confirmation
+are stored alongside the Job. The Control Plane records all steps of a plan in
+one transaction and uses the run row to serialize stop requests and dispatch
+claims. It derives states for existing runs from the stored Jobs as the scanner
+visits them. Older active assignments have no Control Plane execution deadline
+on the Runner.
+
+Roll out the Runner first, drain existing work where practical, and back up the
+V4 database, including Flyway history, before running the V5 Control Plane. To
+roll back, stop the V5 Control Plane and restore the V4 backup into an empty
+database. Reconcile writes made after that backup before routing traffic to the
+restored service.
+
+
+## V6 historical outcomes and cancellation cooldown
+
+V6 backfills terminal run status and completion timestamps from terminal Jobs.
+Runs containing live Jobs remain open. It also adds a per-Job cancellation
+signal timestamp used for an atomic 30-second cooldown. This upgrade preserves
+the V5 checksum. Before upgrading, back up the database and drain pre-upgrade
+live work where possible. To roll back, stop the Control Plane and restore its
+pre-upgrade database backup, including Flyway history, then reconcile later writes.

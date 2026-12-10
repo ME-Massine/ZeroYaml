@@ -25,6 +25,11 @@ public interface RunnerRegistry {
 	 */
 	HeartbeatOutcome heartbeat(String runnerId, String instanceId);
 
+	/** Updates admission when supplied by a newer Runner, retaining legacy heartbeat behavior. */
+	default HeartbeatOutcome heartbeat(String runnerId, String instanceId, Boolean acceptingWork) {
+		return heartbeat(runnerId, instanceId);
+	}
+
 	/**
 	 * Returns the current liveness judgment for {@code runnerId} based on the
 	 * time elapsed since its last acknowledged registration or heartbeat.

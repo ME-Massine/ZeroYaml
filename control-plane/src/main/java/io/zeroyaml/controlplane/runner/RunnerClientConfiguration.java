@@ -22,12 +22,14 @@ class RunnerClientConfiguration {
 	}
 
 	@Bean
-	RunnerClient runnerClient(ManagedChannel runnerManagedChannel, RunnerClientProperties properties) {
+	RunnerClient runnerClient(ManagedChannel runnerManagedChannel, RunnerClientProperties properties,
+			JobCancellationProperties cancellation) {
 		// Keep the generated stub behind the application-facing RunnerClient boundary.
 		return new GrpcRunnerClient(
 				runnerManagedChannel,
 				properties.getPingDeadline(),
-				properties.getDispatchDeadline()
+				properties.getDispatchDeadline(),
+				cancellation.key()
 		);
 	}
 }

@@ -86,6 +86,8 @@ const (
 
 // Config contains startup configuration for the Runner process.
 type Config struct {
+	// CancellationKey authenticates operator cancellation commands and is never logged.
+	CancellationKey string
 	// JobLogs configures optional authenticated output delivery.
 	JobLogs joblogs.Endpoint
 
@@ -169,6 +171,7 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
+		CancellationKey: os.Getenv("ZEROYAML_JOB_CANCELLATION_KEY"),
 		JobLogs: joblogs.Endpoint{
 			Address:     valueFromEnv(envJobLogsAddress, ""),
 			Certificate: valueFromEnv(envJobLogsCertificate, ""),
@@ -200,6 +203,9 @@ func Load() (Config, error) {
 
 // Validate returns an actionable startup error when configuration is invalid.
 func (c Config) Validate() error {
+	if c.CancellationKey != "" && len(c.CancellationKey) < 32 {
+		return errors.New("ZEROYAML_JOB_CANCELLATION_KEY must contain at least 32 bytes")
+	}
 	if strings.TrimSpace(c.GRPCAddress) == "" {
 		return fmt.Errorf("%s must not be empty", envGRPCAddress)
 	}

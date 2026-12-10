@@ -645,7 +645,7 @@ The Control Plane generates its Java gRPC client from `proto/runner/v1/runner.pr
 | `zeroyaml.runner.host` | `localhost` | Runner host name |
 | `zeroyaml.runner.port` | `50051` | Runner gRPC port |
 | `zeroyaml.runner.ping-deadline` | `2s` | Ping RPC deadline |
-| `zeroyaml.runner.dispatch-deadline` | `5s` | `RunJob` RPC deadline |
+| `zeroyaml.runner.dispatch-deadline` | `5s` | `RunJob` and `CancelJob` RPC deadlines |
 
 Override them with Spring Boot environment variables such as `ZEROYAML_RUNNER_HOST`, `ZEROYAML_RUNNER_PORT`, `ZEROYAML_RUNNER_PING_DEADLINE`, and `ZEROYAML_RUNNER_DISPATCH_DEADLINE`; do not hardcode deployment endpoints in Java code.
 
@@ -656,6 +656,11 @@ request and response fields, and its failure semantics are documented in
 A Runner accepts a dispatch only when it is registered, its Docker daemon is
 reachable, and it has a free execution slot; see
 [Runner Docker execution](#runner-docker-execution).
+
+The Control Plane includes an execution deadline in each dispatch and persists
+the run's stop request and retry budget. See
+[Pipeline run configuration](./docs/architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries)
+for the operator API and its TLS and credential setup.
 
 ### Runner-facing gRPC endpoint
 

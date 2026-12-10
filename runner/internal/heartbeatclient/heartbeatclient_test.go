@@ -102,12 +102,14 @@ type fakeRegistrationService struct {
 	runnerv1.UnimplementedRunnerRegistrationServiceServer
 
 	response *runnerv1.HeartbeatResponse
+	request  *runnerv1.HeartbeatRequest
 }
 
 func (s *fakeRegistrationService) Heartbeat(
 	ctx context.Context,
 	req *runnerv1.HeartbeatRequest,
 ) (*runnerv1.HeartbeatResponse, error) {
+	s.request = req
 	return s.response, nil
 }
 
@@ -168,4 +170,19 @@ func newTestIdentity(t *testing.T) runneridentity.Identity {
 	}
 
 	return identity
+}
+
+func TestHeartbeatCarriesCurrentAdmission(t *testing.T) {
+	service := &fakeRegistrationService{response: &runnerv1.HeartbeatResponse{Result: runnerv1.HeartbeatResult_HEARTBEAT_ACKNOWLEDGED}}
+	dial, cleanup := startFakeControlPlane(t, service)
+	defer cleanup()
+	identity := newTestIdentity(t)
+	identity.AcceptingWork = true
+	identity.Admission = func() bool { return false }
+	if _, err := heartbeat(testContext(t), "bufconn", identity, dial); err != nil {
+		t.Fatal(err)
+	}
+	if service.request.AcceptingWork == nil || service.request.GetAcceptingWork() {
+		t.Fatal("closed admission was omitted from heartbeat")
+	}
 }

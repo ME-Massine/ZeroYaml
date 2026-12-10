@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	runnerv1 "github.com/MohamedMBG/ZeroYaml/runner/gen/runner/v1"
@@ -51,7 +52,7 @@ func (s *Server) RunJob(
 		return nil, abandoned
 	}
 
-	response, err := s.acknowledgeJob(req)
+	response, err := s.acknowledgeJob(ctx, req)
 	s.logRunJob(ctx, req, response, err)
 
 	return response, err
@@ -67,12 +68,13 @@ func (s *Server) RunJob(
 //
 // A Runner without a verified Docker daemon reports accepting_work = false and
 // rejects every dispatch with JOB_REJECTION_RUNNER_UNAVAILABLE. So does a
-// Runner whose execution slots are all in use or that is shutting down, because
-// another Runner may take the Job. A Job this Runner cannot map to a container,
+// Runner that is shutting down. Occupied execution slots return AT_CAPACITY,
+// while unconfirmed cleanup returns QUARANTINED so the Control Plane can
+// distinguish backpressure from a recovery requirement. A Job this Runner cannot map to a container,
 // such as one with an unsupported repository scheme, is answered with
 // FAILED_PRECONDITION, since dispatching it again to the same Runner cannot
 // succeed.
-func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobResponse, error) {
+func (s *Server) acknowledgeJob(ctx context.Context, req *runnerv1.RunJobRequest) (*runnerv1.RunJobResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "run job request must be present")
 	}
@@ -93,6 +95,23 @@ func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobRe
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	if instance := req.GetJob().GetExpectedInstanceId(); instance != "" && instance != s.identity.InstanceID {
+		return nil, status.Error(codes.FailedPrecondition, "dispatch targets another Runner instance")
+	}
+	if deadline := req.GetJob().GetDeadline(); deadline != nil {
+		if err := deadline.CheckValid(); err != nil {
+			return nil, status.Error(codes.InvalidArgument, "job deadline is invalid")
+		}
+		if !deadline.AsTime().Add(jobexecution.DeadlineClockSkewAllowance).After(time.Now()) {
+			return s.rejectJob(req.GetJob().GetJobId(), runnerv1.JobRejectionReason_JOB_REJECTION_DEADLINE_EXPIRED,
+				"job execution deadline has expired"), nil
+		}
+	}
+
+	if s.identity.AcceptingWork && !s.identity.IsAcceptingWork() {
+		return s.rejectJob(req.GetJob().GetJobId(), runnerv1.JobRejectionReason_JOB_REJECTION_QUARANTINED,
+			"runner execution admission is closed"), nil
+	}
 	if !s.identity.AcceptingWork || s.jobs == nil {
 		return s.rejectJob(
 			req.GetJob().GetJobId(),
@@ -101,6 +120,9 @@ func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobRe
 		), nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := s.jobs.Submit(req.GetJob()); err != nil {
 		return s.answerSubmitFailure(req.GetJob().GetJobId(), err)
 	}
@@ -119,7 +141,11 @@ func (s *Server) acknowledgeJob(req *runnerv1.RunJobRequest) (*runnerv1.RunJobRe
 // repository location or the command.
 func (s *Server) answerSubmitFailure(jobID string, err error) (*runnerv1.RunJobResponse, error) {
 	switch {
-	case errors.Is(err, jobexecution.ErrAtCapacity), errors.Is(err, jobexecution.ErrClosed):
+	case errors.Is(err, jobexecution.ErrAtCapacity):
+		return s.rejectJob(jobID, runnerv1.JobRejectionReason_JOB_REJECTION_AT_CAPACITY, err.Error()), nil
+	case errors.Is(err, jobexecution.ErrQuarantined):
+		return s.rejectJob(jobID, runnerv1.JobRejectionReason_JOB_REJECTION_QUARANTINED, err.Error()), nil
+	case errors.Is(err, jobexecution.ErrClosed):
 		return s.rejectJob(jobID, runnerv1.JobRejectionReason_JOB_REJECTION_RUNNER_UNAVAILABLE, err.Error()), nil
 	case errors.Is(err, sandbox.ErrUnsupportedJob):
 		return nil, status.Error(codes.FailedPrecondition, err.Error())

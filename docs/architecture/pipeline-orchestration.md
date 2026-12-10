@@ -125,11 +125,8 @@ A step is therefore dispatched only after every step it depends on
 `SUCCEEDED`, and a failed, cancelled, or skipped step stops only the steps that
 depend on it. For the inferred Maven pipeline, where `test` depends on `build`,
 this is the same order as before #170. When nothing is left to execute, the
-pipeline is logged as finished with the number of succeeded, failed,
-cancelled, and skipped steps. The counts come from the recorded statuses, read
-again after the skips, and nothing is logged while a Job that changed
-concurrently is still open. Running progression twice dispatches nothing
-twice and skips nothing twice.
+Control Plane records the terminal run outcome from the stored Jobs. Running
+progression twice leaves terminal Jobs and runs intact.
 
 Progression runs after a push, and after `JobExecutionStatusRecorder` commits a
 terminal status for a Job. The recorder calls `JobCompletionListener` once the
@@ -142,12 +139,11 @@ Each dispatch has two phases.
 First, inside one Job store update, the step is queued, a Runner is selected,
 and the selection is recorded as the Job's assignment. When no Runner is
 available, the Job stays `QUEUED` without an assignment and a warning is
-logged. A bounded scan runs at five-second intervals and retries unassigned
-queued Jobs, including after a Control Plane restart; a redelivered push also
-retries them. The scan reduces its page to distinct pipeline runs and advances
-each run once, and it sends nothing more after the Runner answers unavailable or
-the outcome of a dispatch is unknown, so such a Runner costs one dispatch
-attempt per scan; Jobs still queued afterwards wait for the next scan. Paging and other work can delay a retry beyond one interval.
+logged. Every five seconds, a bounded scan walks up to 64 open runs and
+advances them from recorded state, including after a Control Plane restart.
+An unavailable Runner or an unknown dispatch outcome holds later dispatches
+for the rest of that scan. Paging and other work can delay reconciliation
+beyond one interval.
 
 GitHub rate-limit responses schedule up to two retries of the push, with at
 least one minute of delay and exponential backoff. Numeric `Retry-After` and
@@ -166,7 +162,7 @@ arrives is accepted. The outcome is then handled as follows:
 | --- | --- |
 | Accepted by the assigned Runner process | Job stays `QUEUED` until the running report. |
 | Accepted by any other Runner process | Job is cancelled; the steps that depend on it are skipped. |
-| Rejected as Runner unavailable | Further dispatches stop for that call or scan. The Control Plane clears the refused assignment so the Job can retry. If that write fails, the Job stays assigned and the failure is logged. The remaining ready steps are queued for a later scan. |
+| Rejected as Runner unavailable | The Control Plane clears the assignment and schedules a retry while the attempt and time budgets allow it. Exhaustion ends the Job with a recorded dispatch reason. Later ready steps wait for another call. |
 | Other Runner rejection | Job is cancelled and the rejection reason is logged; the steps that depend on it are skipped. |
 | `INVALID_ARGUMENT` or `FAILED_PRECONDITION` | Job is cancelled, because the Runner can never run it; the steps that depend on it are skipped. |
 | Any other failure, such as `DEADLINE_EXCEEDED`, `UNAVAILABLE`, or a malformed answer | Job stays `QUEUED` and assigned and is not resent, because the Runner may already be executing it. The remaining ready steps are queued without being sent, as above. |
@@ -213,8 +209,8 @@ The Runner frees its concurrency slot before it sends the terminal report.
 Without that, dispatching the next step could be refused as busy by the
 execution that just finished. When several steps are ready at once and the
 Runner has fewer free slots, it refuses the first step beyond them as
-unavailable; that Job and the ready steps after it stay queued without an
-assignment and the five-second retry scan dispatches them as slots free up. See
+at capacity; that Job and later ready steps wait without an assignment.
+The open-run scan retries them as slots free up. See
 [Runner execution sandbox](./runner-execution-sandbox.md).
 
 ## First scenario
@@ -235,29 +231,61 @@ exit code, and the `test` step, which depends on `build`, is skipped.
 repository provider, the Runner selector, and the Runner transport. The run
 against a real Runner and Docker is the automated test of #31.
 
+## Run deadlines, cancellation, and retries
+
+| Control Plane property | Default | Behavior |
+| --- | --- | --- |
+| `zeroyaml.pipeline.job-timeout` | `10m` | Time from a dispatch claim through checkout and execution. Each definitive refusal can receive a new budget on its next dispatch. |
+| `zeroyaml.pipeline.run-timeout` | `1h` | Wall-clock budget from run creation. Includes waiting for dependencies, Runner capacity, and dispatch backoff. |
+| `zeroyaml.pipeline.max-dispatch-attempts` | `5` | Charged dispatch attempts per Job, including the first. Capacity refusals are excluded. Allowed values are 1 through 10. |
+
+Both timeouts accept durations from `1s` through `24h`. The Runner enforces
+the earlier of its local timeout and the absolute Control Plane deadline, which
+is itself capped by the run deadline. The Runner allows five seconds of clock skew at admission and execution. A deadline expired beyond that allowance returns DEADLINE_EXPIRED and becomes JOB_TIMEOUT or RUN_TIMEOUT according to its scope. The Runner reports which deadline fired, so outcome classification does not compare service timestamps. Docker
+cleanup has its own bounded budget. The periodic scan can settle an unconfirmed
+execution one minute after its transmitted deadline if the Runner cannot report.
+
+A capacity acknowledgment clears the assignment without charging the dispatch retry budget. It waits for a free slot within the run deadline. A quarantined Runner closes admission in GetInfo and its next heartbeat. Its explicit rejection holds dispatch without charging retries until readiness recovers or the run deadline expires. An explicit unavailable acknowledgment proves the Runner refused admission.
+The Control Plane stores the attempt count, next eligible time, and final reason.
+Backoff starts at five seconds, doubles after each refusal, and caps at
+80 seconds. Redelivery and restart respect the same budget. A transport error
+or malformed acknowledgment leaves the assignment in place. The Runner may
+have already executed the command, so the Control Plane waits for a report or
+settles the Job after the deadline and cleanup grace. Unconfirmed dispatches use EXECUTION_UNCONFIRMED. Confirmed admissions use JOB_TIMEOUT.
+A completed command is never automatically repeated.
+
+Enable the operator API with a high-entropy `ZEROYAML_PIPELINE_OPERATOR_TOKEN`
+on the Control Plane and a distinct `ZEROYAML_JOB_CANCELLATION_KEY` shared by the
+Control Plane and Runner. Both values require at least 32 bytes. Configure
+native HTTPS with `server.forward-headers-strategy=NONE` and keep both values in
+the deployment's secret store. Proxies must connect to the Control Plane over
+HTTPS. Grant the operator token only to callers authorized to inspect and stop
+all runs. Obtain the numeric run ID from the Control Plane's run log or the
+`pipeline_run.id` column.
+
+- `GET /api/v1/pipeline-runs/{id}` returns status, stop reason, and final failure
+  code. Send the token as an `Authorization: Bearer` header.
+- `POST /api/v1/pipeline-runs/{id}/cancel` persists an idempotent stop request.
+  It returns `202` while stopping and `200` for an already terminal run.
+  Poll the read endpoint for the terminal outcome.
+
+A stop request closes admission and cancels pending Jobs. A separate executor with two workers and a queue of 64 sends cancellation signals, with a persisted 30-second cooldown per Job. An unreachable Runner cannot block the pipeline worker. Queue overload is retried by a later scan. Active Jobs settle when their terminal reports arrive or the
+Runner confirms a previously admitted sandbox is gone. If the Runner is
+unreachable, its deadline still bounds execution and the scan settles the run
+after cleanup grace. Reports for Jobs that finished before the stop stay in
+their recorded state. Explicit cancellation ends the run as `CANCELLED` with
+`USER_CANCELLED`, a run deadline ends it as `FAILED` with `RUN_TIMEOUT`, and
+otherwise a failed step or exhausted dispatch produces a failed run with the
+recorded reason. Cancellation observed by the Runner is retained as the
+existing `CANCELLED` execution failure reason when it sends a terminal report.
+
 ## Limits
 
-- Orchestration state is not durable. A Control Plane restart loses waiting
-  pushes and completions. A redelivered push resumes a pipeline whose step
-  waited for a Runner or whose completion was lost.
-- A Job whose `RunJob` outcome is unknown stays `QUEUED` and assigned.
-  Recovering it is Phase 5 work (#210). While an unreachable Runner is still
-  considered healthy, each push, completion, or retry scan can leave one more
-  Job in this state.
-- The retry scan finds only Jobs that are `QUEUED` without an assignment. A step
-  that became ready, or that should be skipped, stays `CREATED` when the Control
-  Plane stops before it handles the completion, until a redelivered push or
-  another completion of the run. The same holds for a step whose Job store
-  update failed before it was queued. Reconciling runs at startup is Phase 5
-  work (#209).
-- Dispatch reaches one configured Runner endpoint. With several registered
-  Runners, a selection that does not match the endpoint's process cancels the
-  Job instead of routing it.
-- Queueing and cancellation publish no lifecycle event.
-- `ReportJobStatus` is still unauthenticated. A sender that knows a dispatched
-  Job's `runner_id` and `instance_id` can report status for it. Transport
-  authentication is Phase 6 work.
-- Independent steps are dispatched together, but there is one configured
-  Runner endpoint, so parallelism is bounded by that Runner's concurrency.
-  Retries, timeouts, and superseding an earlier push are later work (#171 and
-  later phases).
+- Repository pushes waiting in the process-local queue still need redelivery
+  after a restart. The open-run scan reconciles plans already persisted.
+- Dispatch reaches one configured Runner endpoint. Several registered Runners
+  require routing before all can be used.
+- Queueing, cancellation, and skipping publish no dedicated lifecycle event.
+- The cancellation RPC authenticates its command. Runner status reporting
+  remains on its existing transport. Mutual transport authentication is
+  Phase 6 work.

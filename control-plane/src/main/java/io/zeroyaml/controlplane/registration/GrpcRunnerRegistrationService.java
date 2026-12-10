@@ -49,7 +49,8 @@ class GrpcRunnerRegistrationService extends RunnerRegistrationServiceGrpc.Runner
 
 	@Override
 	public void heartbeat(HeartbeatRequest request, StreamObserver<HeartbeatResponse> responseObserver) {
-		var outcome = registry.heartbeat(request.getRunnerId(), request.getInstanceId());
+		var outcome = registry.heartbeat(request.getRunnerId(), request.getInstanceId(),
+				request.hasAcceptingWork() ? request.getAcceptingWork() : null);
 		responseObserver.onNext(toResponse(outcome));
 		responseObserver.onCompleted();
 	}

@@ -29,11 +29,9 @@ public enum PipelineStatus {
 	/**
 	 * Indicates whether a pipeline run in this state may move to {@code target}.
 	 *
-	 * <p>{@code SUCCEEDED} and {@code FAILED} are reachable only from
-	 * {@code RUNNING}, because both require a step whose Job started; this mirrors
-	 * the Job lifecycle. A run that has not started may still be cancelled, for
-	 * example when its first Job is cancelled before it runs. A terminal state
-	 * allows no transition, including to itself.</p>
+	 * <p>A pending run can fail before a Job starts if its deadline or dispatch
+	 * budget is exhausted. Success requires execution. A terminal state allows
+	 * no transition, including to itself.</p>
 	 *
 	 * @param target requested next state
 	 * @return {@code true} when the transition is allowed
@@ -41,7 +39,7 @@ public enum PipelineStatus {
 	public boolean canTransitionTo(PipelineStatus target) {
 		Objects.requireNonNull(target, "target must not be null");
 		return switch (this) {
-			case PENDING -> target == RUNNING || target == CANCELLED;
+			case PENDING -> target == RUNNING || target == FAILED || target == CANCELLED;
 			case RUNNING -> target.isTerminal();
 			case SUCCEEDED, FAILED, CANCELLED -> false;
 		};

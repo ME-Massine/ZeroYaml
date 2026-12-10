@@ -1,6 +1,7 @@
 package io.zeroyaml.controlplane.orchestration;
 
 import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RUNNER;
+import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.progression;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -63,7 +64,7 @@ class PipelineProgressionTest {
 	private final JobStore jobs = ExecutionTestSupport.inMemoryJobStore();
 	private final FixedRunnerSelector selector = new FixedRunnerSelector();
 	private final RecordingRunnerClient runner = new RecordingRunnerClient();
-	private final PipelineProgression progression = new PipelineProgression(jobs, selector, runner, clock);
+	private final PipelineProgression progression = progression(jobs, selector, runner, clock);
 
 	@Test
 	void recordsTheAssignmentBeforeTheRunnerIsCalled() {
@@ -107,7 +108,7 @@ class PipelineProgressionTest {
 		progression.advance(PIPELINE, SOURCE);
 		selector.available = true;
 
-		new PipelineProgression(jobs, selector, runner, clock).retryQueued();
+		progression(jobs, selector, runner, clock).retryQueued();
 
 		assertEquals(List.of(steps.getFirst()), dispatchedIds());
 	}
@@ -121,7 +122,7 @@ class PipelineProgressionTest {
 		when(store.find(first)).thenThrow(new IllegalStateException("test failure"));
 		when(store.find(second)).thenReturn(Optional.empty());
 
-		new PipelineProgression(store, selector, runner, clock).retryQueued();
+		progression(store, selector, runner, clock).retryQueued();
 
 		verify(store).find(second);
 	}
@@ -298,7 +299,7 @@ class PipelineProgressionTest {
 			return JobDispatchResult.rejected(job.id(), JobRejectionReason.RUNNER_UNAVAILABLE, RUNNER, "runner is busy");
 		};
 
-		new PipelineProgression(store, selector, runner, clock).retryQueued();
+		progression(store, selector, runner, clock).retryQueued();
 
 		assertEquals(List.of(steps.getFirst()), dispatchedIds());
 		assertEquals(RUNNER, job(steps.getFirst()).runnerAssignment().orElseThrow());
@@ -367,7 +368,7 @@ class PipelineProgressionTest {
 		progression.advance(PIPELINE, SOURCE);
 		var store = spy(jobs);
 
-		new PipelineProgression(store, selector, runner, clock).advance(PIPELINE, SOURCE);
+		progression(store, selector, runner, clock).advance(PIPELINE, SOURCE);
 
 		verify(store, never()).update(eq(steps.getFirst()), any());
 	}
@@ -477,7 +478,7 @@ class PipelineProgressionTest {
 		progression.advanceAfter(steps.get(0));
 		var skippedAt = job(steps.get(1)).completedAt().orElseThrow();
 
-		new PipelineProgression(jobs, selector, runner, Clock.fixed(NOW.plusSeconds(60), ZoneOffset.UTC))
+		progression(jobs, selector, runner, Clock.fixed(NOW.plusSeconds(60), ZoneOffset.UTC))
 				.advance(PIPELINE, SOURCE);
 
 		assertEquals(JobStatus.SKIPPED, status(steps.get(1)));
@@ -635,14 +636,14 @@ class PipelineProgressionTest {
 			}
 			return statuses;
 		}).when(store).findPipelineStepStatuses(PIPELINE, SOURCE);
-		return new PipelineProgression(store, selector, runner, clock);
+		return progression(store, selector, runner, clock);
 	}
 
 	/** A progression for which every update of one Job fails, as on a locked row. */
 	private PipelineProgression progressionWithFailingUpdate(JobId failing) {
 		var store = spy(jobs);
 		doThrow(new IllegalStateException("test failure")).when(store).update(eq(failing), any());
-		return new PipelineProgression(store, selector, runner, clock);
+		return progression(store, selector, runner, clock);
 	}
 
 	private void queueUnassigned(JobId id) {

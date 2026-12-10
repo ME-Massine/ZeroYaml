@@ -19,19 +19,26 @@ type JobSubmitter interface {
 
 type Server struct {
 	runnerv1.UnimplementedRunnerServiceServer
-	identity runneridentity.Identity
-	jobs     JobSubmitter
-	logger   *slog.Logger
+	identity        runneridentity.Identity
+	jobs            JobSubmitter
+	logger          *slog.Logger
+	cancellationKey []byte
 }
 
 // New creates the Runner gRPC service for one process identity. Accepted Jobs
 // are handed to jobs; a nil jobs rejects every dispatch as unavailable. The
 // logger receives one structured record per RunJob dispatch.
 func New(identity runneridentity.Identity, jobs JobSubmitter, logger *slog.Logger) *Server {
+	return NewWithCancellation(identity, jobs, logger, "")
+}
+
+// NewWithCancellation enables authenticated cancellation when key is configured.
+func NewWithCancellation(identity runneridentity.Identity, jobs JobSubmitter, logger *slog.Logger, key string) *Server {
 	return &Server{
-		identity: identity,
-		jobs:     jobs,
-		logger:   logger,
+		identity:        identity,
+		jobs:            jobs,
+		logger:          logger,
+		cancellationKey: []byte(key),
 	}
 }
 

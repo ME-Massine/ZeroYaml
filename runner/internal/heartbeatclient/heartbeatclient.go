@@ -7,6 +7,7 @@ package heartbeatclient
 import (
 	"context"
 	"fmt"
+	"google.golang.org/protobuf/proto"
 
 	runnerv1 "github.com/MohamedMBG/ZeroYaml/runner/gen/runner/v1"
 	"github.com/MohamedMBG/ZeroYaml/runner/internal/runneridentity"
@@ -50,8 +51,9 @@ func heartbeat(ctx context.Context, address string, identity runneridentity.Iden
 	client := runnerv1.NewRunnerRegistrationServiceClient(connection)
 
 	response, err := client.Heartbeat(ctx, &runnerv1.HeartbeatRequest{
-		RunnerId:   identity.RunnerID,
-		InstanceId: identity.InstanceID,
+		RunnerId:      identity.RunnerID,
+		InstanceId:    identity.InstanceID,
+		AcceptingWork: proto.Bool(identity.IsAcceptingWork()),
 	})
 	if err != nil {
 		return Result{}, fmt.Errorf("send heartbeat to control plane at %s: %w", address, err)

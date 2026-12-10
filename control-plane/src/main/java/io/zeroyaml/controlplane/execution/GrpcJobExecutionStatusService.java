@@ -139,6 +139,7 @@ class GrpcJobExecutionStatusService extends JobExecutionStatusServiceGrpc.JobExe
 	private static JobExecutionFailureReason failureReasonOf(JobExecutionResult result) {
 		return switch (result.getFailureReason()) {
 			case JOB_EXECUTION_FAILURE_NON_ZERO_EXIT -> JobExecutionFailureReason.NON_ZERO_EXIT;
+			case JOB_EXECUTION_FAILURE_RUN_TIMEOUT -> JobExecutionFailureReason.RUN_TIMEOUT;
 			case JOB_EXECUTION_FAILURE_TIMEOUT -> JobExecutionFailureReason.TIMEOUT;
 			case JOB_EXECUTION_FAILURE_CANCELLED -> JobExecutionFailureReason.CANCELLED;
 			case JOB_EXECUTION_FAILURE_EXECUTION_ERROR -> JobExecutionFailureReason.EXECUTION_ERROR;

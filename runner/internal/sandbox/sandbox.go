@@ -87,9 +87,15 @@ const (
 	OutcomeExecutionError Outcome = "execution_error"
 )
 
-// Result describes how one execution ended.
+var errCleanupIncomplete = errors.New("Docker resource cleanup incomplete")
+
+// Result describes how one execution ended, including unconfirmed resource release.
 type Result struct {
-	Outcome Outcome
+	// CleanupIncomplete requires operator recovery before this Runner admits more work.
+	CleanupIncomplete bool
+	// RunDeadlineExceeded records the first deadline cause before cleanup.
+	RunDeadlineExceeded bool
+	Outcome             Outcome
 
 	// ExitCode is the Job command's exit code. It is nil when the command did
 	// not run to completion, so an absent code is never mistaken for success.
@@ -167,12 +173,13 @@ func newSandbox(
 
 // Run executes spec and reports how it ended. It never returns before every
 // Docker resource it created has been removed or its removal has failed and
-// been logged.
+// been propagated as incomplete cleanup.
 //
 // Cancelling ctx stops the execution and yields OutcomeCancelled; exceeding
 // spec.Timeout yields OutcomeTimedOut.
 func (s *Sandbox) Run(ctx context.Context, spec Spec) Result {
-	runCtx, cancel := context.WithTimeout(ctx, spec.Timeout)
+	localTimeout := errors.New("local execution budget exceeded")
+	runCtx, cancel := context.WithTimeoutCause(ctx, spec.Timeout, localTimeout)
 	defer cancel()
 	executionID, err := s.newID()
 	if err != nil {
@@ -183,6 +190,8 @@ func (s *Sandbox) Run(ctx context.Context, spec Spec) Result {
 	output := &jobOutput{capture: joblogs.NewCapture(runCtx, spec.JobID, s.logs)}
 	result := s.run(ctx, runCtx, executionID, spec, output)
 	result.ExecutionID = executionID
+	result.RunDeadlineExceeded = result.Outcome == OutcomeTimedOut && spec.DeadlineIsRunTimeout &&
+		errors.Is(context.Cause(runCtx), context.DeadlineExceeded)
 	if output.started {
 		interrupted := result.Outcome == OutcomeCancelled || result.Outcome == OutcomeTimedOut || result.Outcome == OutcomeExecutionError
 		s.closeLog(ctx, output.capture, interrupted)
@@ -205,7 +214,7 @@ func (s *Sandbox) closeLog(ctx context.Context, capture *joblogs.Capture, interr
 	}
 }
 
-func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID string, spec Spec, output *jobOutput) Result {
+func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID string, spec Spec, output *jobOutput) (result Result) {
 	names := newResourceNames(executionID)
 	claim, err := s.newClaim()
 	if err != nil {
@@ -220,13 +229,20 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 		// execution's claim, so a same-named workspace of another execution is
 		// never deleted.
 		if claimant, inspectErr := s.workspaceClaimant(ctx, names); inspectErr != nil {
-			s.logger.DebugContext(ctx, "workspace volume not found after a failed create",
-				slog.String("execution_id", executionID), slog.String("error", inspectErr.Error()))
+			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
+			found, listErr := s.docker(checkCtx, "volume", "ls", "--quiet", "--filter", "name=^"+names.volume+"$")
+			cancel()
+			if listErr != nil || strings.TrimSpace(found) != "" {
+				return Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true,
+					Message: "workspace absence could not be confirmed after failed creation"}
+			}
 		} else if claimant == claim {
-			s.remove(ctx, executionID, "workspace volume", "volume", "rm", "--force", names.volume)
+			if cleanupErr := s.remove(ctx, executionID, "workspace volume", "volume", "rm", "--force", names.volume); cleanupErr != nil {
+				return Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true, Message: errCleanupIncomplete.Error()}
+			}
 		}
 
-		return s.interrupted(ctx, runCtx, spec, "workspace creation", err)
+		return s.interrupted(ctx, runCtx, "workspace creation", err)
 	}
 
 	claimant, err := s.workspaceClaimant(ctx, names)
@@ -236,7 +252,7 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 		s.logger.WarnContext(ctx, "workspace volume ownership could not be verified; volume left for manual cleanup",
 			slog.String("execution_id", executionID), slog.String("error", err.Error()))
 
-		return s.interrupted(ctx, runCtx, spec, "workspace ownership check", err)
+		return Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true, Message: "workspace ownership check failed; cleanup incomplete"}
 	}
 	if claimant != claim {
 		s.logger.WarnContext(ctx, "workspace volume already belongs to another execution",
@@ -247,11 +263,15 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 			Message: fmt.Sprintf("workspace volume %s already belongs to another execution; it was left untouched", names.volume),
 		}
 	}
-	defer s.remove(ctx, executionID, "workspace volume", "volume", "rm", "--force", names.volume)
+	defer func() {
+		if err := s.remove(ctx, executionID, "workspace volume", "volume", "rm", "--force", names.volume); err != nil {
+			result = Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true, Message: errCleanupIncomplete.Error()}
+		}
+	}()
 
 	checkoutExitCode, err := s.runContainer(ctx, runCtx, executionID, names.checkout, checkoutCreateArgs(spec, names), nil)
 	if err != nil {
-		return s.interrupted(ctx, runCtx, spec, "source checkout", err)
+		return s.interrupted(ctx, runCtx, "source checkout", err)
 	}
 	if checkoutExitCode != 0 {
 		return Result{
@@ -265,7 +285,7 @@ func (s *Sandbox) run(ctx context.Context, runCtx context.Context, executionID s
 
 	exitCode, err := s.runContainer(ctx, runCtx, executionID, names.job, jobCreateArgs(spec, names, s.logs != nil), output)
 	if err != nil {
-		return s.interrupted(ctx, runCtx, spec, "job command", err)
+		return s.interrupted(ctx, runCtx, "job command", err)
 	}
 
 	if exitCode != 0 {
@@ -290,23 +310,25 @@ func (s *Sandbox) runContainer(
 	name string,
 	createArgs []string,
 	output *jobOutput,
-) (int32, error) {
+) (exit int32, resultErr error) {
 	created, err := s.docker(runCtx, createArgs...)
 	if err != nil {
 		// The container may exist even though the create call failed: a create
 		// stopped by the deadline or a cancellation during a slow image pull, or
 		// one whose response was lost, still leaves the named container behind.
 		// It is therefore removed by name after every create failure.
-		s.removeAfterFailedCreate(ctx, executionID, "container", "rm", "--force", "--volumes", name)
+		cleanupErr := s.removeAfterFailedCreate(ctx, executionID, "container", "rm", "--force", "--volumes", name)
 
-		return 0, err
+		return 0, errors.Join(err, cleanupErr)
 	}
 
 	containerID := strings.TrimSpace(created)
 	if containerID == "" {
 		return 0, errors.New("docker create returned no container ID")
 	}
-	defer s.remove(ctx, executionID, "container", "rm", "--force", "--volumes", containerID)
+	defer func() {
+		resultErr = errors.Join(resultErr, s.remove(ctx, executionID, "container", "rm", "--force", "--volumes", containerID))
+	}()
 
 	if output != nil {
 		// A failed start may still have run the command, so its output is
@@ -414,15 +436,18 @@ func stopLogs(followed <-chan error, stopFollowing context.CancelFunc, capture *
 // interrupted classifies an execution that stopped before a command exited.
 // Cancellation is checked before the deadline because a Runner shutdown must
 // be reported as a cancellation even if the time budget also ran out.
-func (s *Sandbox) interrupted(ctx context.Context, runCtx context.Context, spec Spec, stage string, err error) Result {
-	if ctx.Err() != nil {
+func (s *Sandbox) interrupted(ctx context.Context, runCtx context.Context, stage string, err error) Result {
+	if errors.Is(err, errCleanupIncomplete) {
+		return Result{Outcome: OutcomeExecutionError, CleanupIncomplete: true, Message: errCleanupIncomplete.Error()}
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return Result{Outcome: OutcomeCancelled, Message: fmt.Sprintf("execution cancelled during %s", stage)}
 	}
 
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return Result{
 			Outcome: OutcomeTimedOut,
-			Message: fmt.Sprintf("execution exceeded its %s time budget during %s", spec.Timeout, stage),
+			Message: fmt.Sprintf("execution deadline exceeded during %s", stage),
 		}
 	}
 
@@ -431,18 +456,29 @@ func (s *Sandbox) interrupted(ctx context.Context, runCtx context.Context, spec 
 
 // remove deletes one Docker resource with a context detached from the
 // execution, so cleanup still runs after a cancellation or timeout. A failed
-// removal is logged with the execution identifier for manual cleanup; it never
-// changes the execution result.
-func (s *Sandbox) remove(ctx context.Context, executionID string, resource string, args ...string) {
-	s.removeResource(ctx, slog.LevelWarn, executionID, resource, args...)
+// removal is logged with the execution identifier and propagated as incomplete cleanup.
+func (s *Sandbox) remove(ctx context.Context, executionID string, resource string, args ...string) error {
+	return s.removeResource(ctx, slog.LevelWarn, executionID, resource, args...)
 }
 
 // removeAfterFailedCreate removes a resource that a failed docker create may
 // have left behind. The named resource often does not exist, because the create
 // failed before the daemon acted, so a failed removal here is expected and is
 // recorded at debug level rather than as a warning.
-func (s *Sandbox) removeAfterFailedCreate(ctx context.Context, executionID string, resource string, args ...string) {
-	s.removeResource(ctx, slog.LevelDebug, executionID, resource, args...)
+func (s *Sandbox) removeAfterFailedCreate(ctx context.Context, executionID string, resource string, args ...string) error {
+	err := s.removeResource(ctx, slog.LevelDebug, executionID, resource, args...)
+	if err == nil {
+		return nil
+	}
+	// A successful daemon listing proves absence without parsing localized CLI errors.
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
+	defer cancel()
+	name := args[len(args)-1]
+	found, checkErr := s.docker(checkCtx, "container", "ls", "--all", "--quiet", "--filter", "name=^/"+name+"$")
+	if checkErr == nil && strings.TrimSpace(found) == "" {
+		return nil
+	}
+	return err
 }
 
 func (s *Sandbox) removeResource(
@@ -451,20 +487,33 @@ func (s *Sandbox) removeResource(
 	executionID string,
 	resource string,
 	args ...string,
-) {
+) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
 	defer cancel()
 
-	if _, err := s.docker(cleanupCtx, args...); err != nil {
-		s.logger.LogAttrs(
-			ctx,
-			level,
-			"docker resource cleanup failed",
-			slog.String("execution_id", executionID),
-			slog.String("resource", resource),
-			slog.String("error", err.Error()),
-		)
+	// Removal is idempotent. Retry short daemon/resource-release races within
+	// one cleanup deadline, independent of execution cancellation.
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, lastErr = s.docker(cleanupCtx, args...); lastErr == nil {
+			return nil
+		}
+		if attempt < 2 {
+			timer := time.NewTimer(time.Duration(1<<attempt) * 100 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-cleanupCtx.Done():
+				timer.Stop()
+			}
+		}
+		if cleanupCtx.Err() != nil {
+			break
+		}
 	}
+	s.logger.LogAttrs(ctx, level, "docker resource cleanup failed",
+		slog.String("execution_id", executionID), slog.String("resource", resource),
+		slog.String("error", lastErr.Error()))
+	return errCleanupIncomplete
 }
 
 // workspaceClaimant reads the claim token of the execution's workspace volume.

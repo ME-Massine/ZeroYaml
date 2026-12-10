@@ -19,9 +19,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	RunnerService_Ping_FullMethodName    = "/zeroyaml.runner.v1.RunnerService/Ping"
-	RunnerService_GetInfo_FullMethodName = "/zeroyaml.runner.v1.RunnerService/GetInfo"
-	RunnerService_RunJob_FullMethodName  = "/zeroyaml.runner.v1.RunnerService/RunJob"
+	RunnerService_Ping_FullMethodName      = "/zeroyaml.runner.v1.RunnerService/Ping"
+	RunnerService_GetInfo_FullMethodName   = "/zeroyaml.runner.v1.RunnerService/GetInfo"
+	RunnerService_RunJob_FullMethodName    = "/zeroyaml.runner.v1.RunnerService/RunJob"
+	RunnerService_CancelJob_FullMethodName = "/zeroyaml.runner.v1.RunnerService/CancelJob"
 )
 
 // RunnerServiceClient is the client API for RunnerService service.
@@ -44,6 +45,8 @@ type RunnerServiceClient interface {
 	//     JOB_REJECTED and a rejection reason, because the refusal is a Runner
 	//     state decision the Control Plane must record rather than retry blindly.
 	RunJob(ctx context.Context, in *RunJobRequest, opts ...grpc.CallOption) (*RunJobResponse, error)
+	// Signal cancellation for an active Job on the addressed Runner process.
+	CancelJob(ctx context.Context, in *CancelJobRequest, opts ...grpc.CallOption) (*CancelJobResponse, error)
 }
 
 type runnerServiceClient struct {
@@ -84,6 +87,16 @@ func (c *runnerServiceClient) RunJob(ctx context.Context, in *RunJobRequest, opt
 	return out, nil
 }
 
+func (c *runnerServiceClient) CancelJob(ctx context.Context, in *CancelJobRequest, opts ...grpc.CallOption) (*CancelJobResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelJobResponse)
+	err := c.cc.Invoke(ctx, RunnerService_CancelJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RunnerServiceServer is the server API for RunnerService service.
 // All implementations must embed UnimplementedRunnerServiceServer
 // for forward compatibility.
@@ -104,6 +117,8 @@ type RunnerServiceServer interface {
 	//     JOB_REJECTED and a rejection reason, because the refusal is a Runner
 	//     state decision the Control Plane must record rather than retry blindly.
 	RunJob(context.Context, *RunJobRequest) (*RunJobResponse, error)
+	// Signal cancellation for an active Job on the addressed Runner process.
+	CancelJob(context.Context, *CancelJobRequest) (*CancelJobResponse, error)
 	mustEmbedUnimplementedRunnerServiceServer()
 }
 
@@ -122,6 +137,9 @@ func (UnimplementedRunnerServiceServer) GetInfo(context.Context, *GetInfoRequest
 }
 func (UnimplementedRunnerServiceServer) RunJob(context.Context, *RunJobRequest) (*RunJobResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RunJob not implemented")
+}
+func (UnimplementedRunnerServiceServer) CancelJob(context.Context, *CancelJobRequest) (*CancelJobResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelJob not implemented")
 }
 func (UnimplementedRunnerServiceServer) mustEmbedUnimplementedRunnerServiceServer() {}
 func (UnimplementedRunnerServiceServer) testEmbeddedByValue()                       {}
@@ -198,6 +216,24 @@ func _RunnerService_RunJob_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RunnerService_CancelJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RunnerServiceServer).CancelJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RunnerService_CancelJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RunnerServiceServer).CancelJob(ctx, req.(*CancelJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RunnerService_ServiceDesc is the grpc.ServiceDesc for RunnerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -216,6 +252,10 @@ var RunnerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RunJob",
 			Handler:    _RunnerService_RunJob_Handler,
+		},
+		{
+			MethodName: "CancelJob",
+			Handler:    _RunnerService_CancelJob_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

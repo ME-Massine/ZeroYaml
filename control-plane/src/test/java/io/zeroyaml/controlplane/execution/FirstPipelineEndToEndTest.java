@@ -27,6 +27,9 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import java.security.cert.CertificateFactory;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -46,6 +49,9 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 /** Exercises the signed push through a real Runner, Docker, logs, and PostgreSQL. */
 @EnabledIfEnvironmentVariable(named = "ZEROYAML_E2E_TESTS", matches = "1")
 class FirstPipelineEndToEndTest {
+
+	private static final String CANCELLATION_KEY = "fixture-cancellation-key-32-bytes-only";
+	private static final String OPERATOR_TOKEN = "fixture-operator-token-32-bytes-only";
 
 	private static final String SECRET = "fixture-webhook-secret-only";
 
@@ -113,6 +119,77 @@ class FirstPipelineEndToEndTest {
 	}
 
 	@Test
+	void operatorCancellationStopsDockerAndPersistsCancelledRun(@TempDir Path directory) throws Exception {
+		var sources = Files.createDirectories(directory.resolve("sources"));
+		var revision = repository(sources, "cancel", "#!/bin/sh\necho cancellation-fixture-started\nexec sleep 300\n");
+		var serverIdentity = identity(directory, "server", "dns:localhost", "serverAuth");
+		var runnerIdentity = identity(directory, "runner", "uri:urn:zeroyaml:runner:" + RUNNER_ID, "clientAuth");
+		var ports = new Ports(freePort(), freePort(), freePort());
+		var output = directory.resolve("runner.log");
+		var api = startFixtureApi(List.of("/repos/fixture/cancel/git/trees/" + revision));
+		var trust = KeyStore.getInstance(KeyStore.getDefaultType());
+		trust.load(null, null);
+		try (var certificate = Files.newInputStream(serverIdentity.certificate())) {
+			trust.setCertificateEntry("fixture", CertificateFactory.getInstance("X.509").generateCertificate(certificate));
+		}
+		var factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+		factory.init(trust);
+		var tls = SSLContext.getInstance("TLS");
+		tls.init(null, factory.getTrustManagers(), null);
+		try (var postgres = new PostgreSQLContainer("postgres:16-alpine")) {
+			postgres.start();
+			try (var context = startControlPlane(postgres, api, sources, ports, serverIdentity, runnerIdentity,
+					"--server.ssl.enabled=true", "--server.ssl.certificate=" + serverIdentity.certificate(),
+					"--server.ssl.certificate-private-key=" + serverIdentity.key(),
+					"--server.forward-headers-strategy=NONE", "--ZEROYAML_PIPELINE_OPERATOR_TOKEN=" + OPERATOR_TOKEN,
+					"--ZEROYAML_JOB_CANCELLATION_KEY=" + CANCELLATION_KEY);
+				 var http = HttpClient.newBuilder().sslContext(tls).connectTimeout(Duration.ofSeconds(10)).build()) {
+				var process = startRunner(directory, sources, ports, serverIdentity, runnerIdentity, output);
+				try (var cleanup = new RunnerCleanup(process, directory, output)) {
+					await("Runner registration", Duration.ofSeconds(60),
+							() -> !context.getBean(RunnerRegistry.class).availableRunners().isEmpty(), output);
+					await("Runner listener", Duration.ofSeconds(30), () -> listening(ports.runner()), output);
+					var jdbc = context.getBean(JdbcTemplate.class);
+					jdbc.update(INSERT_CONNECTION, "cancel");
+					var port = ((ServletWebServerApplicationContext) context).getWebServer().getPort();
+					var base = "https://localhost:" + port;
+					sendSignedPush(http, base, revision, "cancel");
+					await("Docker job running", Duration.ofSeconds(60), () -> {
+						try {
+							var ids = executionIds(Files.readString(output));
+								return ids.size() == 1 &&
+									!command(directory, null, "docker", "ps", "--quiet", "--filter", "name=zeroyaml-" + ids.getFirst() + "-job").isBlank() &&
+									jdbc.queryForObject("SELECT count(*) FROM job WHERE status = 'RUNNING'", Integer.class) == 1;
+						} catch (Exception exception) { throw new IllegalStateException(exception); }
+					}, output);
+					var run = jdbc.queryForObject("SELECT id FROM pipeline_run", Long.class);
+					var endpoint = base + "/api/v1/pipeline-runs/" + run;
+					var request = HttpRequest.newBuilder(URI.create(endpoint + "/cancel"))
+							.timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + OPERATOR_TOKEN)
+							.POST(HttpRequest.BodyPublishers.noBody()).build();
+					assertEquals(202, http.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
+					await("persisted cancelled run", Duration.ofSeconds(60), () -> "CANCELLED".equals(
+							jdbc.queryForObject("SELECT status FROM pipeline_run WHERE id = ?", String.class, run)), output);
+					assertEquals(List.of("FAILED", "CANCELLED"), jdbc.queryForList(
+							"SELECT status FROM job ORDER BY step_position", String.class));
+					assertEquals("CANCELLED", jdbc.queryForObject("SELECT failure_code FROM job WHERE step_name = 'build'", String.class));
+					assertEquals(0, jdbc.queryForObject("SELECT dispatch_attempts FROM job WHERE step_name = 'test'", Integer.class));
+					var ids = executionIds(Files.readString(output));
+					assertEquals(1, ids.size());
+					for (var id : ids) {
+						var filter = "label=io.zeroyaml.execution-id=" + id;
+						assertTrue(command(directory, null, "docker", "ps", "--all", "--quiet", "--filter", filter).isBlank());
+						assertTrue(command(directory, null, "docker", "volume", "ls", "--quiet", "--filter", filter).isBlank());
+					}
+					var read = HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofSeconds(10))
+							.header("Authorization", "Bearer " + OPERATOR_TOKEN).build();
+					assertTrue(http.send(read, HttpResponse.BodyHandlers.ofString()).body().contains("CANCELLED"));
+				}
+			}
+		} finally { api.stop(0); }
+	}
+
+	@Test
 	void cleanupRemovesOnlyRecordedExecutionResources(@TempDir Path directory) throws Exception {
 		var id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
 		var otherId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
@@ -157,8 +234,8 @@ class FirstPipelineEndToEndTest {
 	}
 
 	private static ConfigurableApplicationContext startControlPlane(PostgreSQLContainer postgres, HttpServer fixtureApi,
-			Path sources, Ports ports, Identity serverIdentity, Identity runnerIdentity) {
-		return new SpringApplicationBuilder(ControlPlaneApplication.class).run(
+			Path sources, Ports ports, Identity serverIdentity, Identity runnerIdentity, String... extra) {
+		var args = new ArrayList<>(List.of(
 				"--server.port=0",
 				"--zeroyaml.registration.port=" + ports.registration(),
 				"--zeroyaml.runner.host=127.0.0.1",
@@ -175,7 +252,9 @@ class FirstPipelineEndToEndTest {
 				"--zeroyaml.job-logs.port=" + ports.logs(),
 				"--zeroyaml.job-logs.certificate=" + serverIdentity.certificate(),
 				"--zeroyaml.job-logs.private-key=" + serverIdentity.key(),
-				"--zeroyaml.job-logs.client-ca=" + runnerIdentity.certificate());
+				"--zeroyaml.job-logs.client-ca=" + runnerIdentity.certificate()));
+		args.addAll(List.of(extra));
+		return new SpringApplicationBuilder(ControlPlaneApplication.class).run(args.toArray(String[]::new));
 	}
 
 	private static Process startRunner(Path directory, Path sources, Ports ports, Identity serverIdentity,
@@ -189,6 +268,7 @@ class FirstPipelineEndToEndTest {
 				.redirectOutput(runnerOutput.toFile());
 		// Developer ZEROYAML_* settings must not leak into the Runner under test.
 		builder.environment().keySet().removeIf(key -> key.toUpperCase(Locale.ROOT).startsWith("ZEROYAML_"));
+		builder.environment().put("ZEROYAML_JOB_CANCELLATION_KEY", CANCELLATION_KEY);
 		builder.environment().putAll(Map.of(
 				"ZEROYAML_RUNNER_ID", RUNNER_ID,
 				"ZEROYAML_RUNNER_GRPC_ADDRESS", "127.0.0.1:" + ports.runner(),
@@ -293,13 +373,19 @@ class FirstPipelineEndToEndTest {
 	}
 
 	private static void sendSignedPush(int port, String revision, String name) throws Exception {
+		try (var http = HttpClient.newHttpClient()) {
+			sendSignedPush(http, "http://127.0.0.1:" + port, revision, name);
+		}
+	}
+
+	private static void sendSignedPush(HttpClient http, String base, String revision, String name) throws Exception {
 		var payload = ("{\"ref\":\"refs/heads/main\",\"deleted\":false,\"after\":\"" + revision
 				+ "\",\"repository\":{\"owner\":{\"login\":\"fixture\"},\"name\":\"" + name
 				+ "\"},\"head_commit\":{\"timestamp\":\"2026-01-01T00:00:00Z\"}}").getBytes(StandardCharsets.UTF_8);
 		var mac = Mac.getInstance("HmacSHA256");
 		mac.init(new SecretKeySpec(SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
 		var signature = "sha256=" + HexFormat.of().formatHex(mac.doFinal(payload));
-		var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/webhooks/github"))
+		var request = HttpRequest.newBuilder(URI.create(base + "/webhooks/github"))
 				.timeout(Duration.ofSeconds(10))
 				.header("Content-Type", "application/json")
 				.header("X-GitHub-Event", "push")
@@ -307,7 +393,7 @@ class FirstPipelineEndToEndTest {
 				.header("X-Hub-Signature-256", signature)
 				.POST(HttpRequest.BodyPublishers.ofByteArray(payload))
 				.build();
-		try (var http = HttpClient.newHttpClient()) {
+		{
 			var response = http.send(request, HttpResponse.BodyHandlers.ofString());
 			assertEquals(202, response.statusCode(), "webhook: " + response.body());
 		}
@@ -325,11 +411,14 @@ class FirstPipelineEndToEndTest {
 	 * {@code sh}.
 	 */
 	private static String repository(Path sources, String name, boolean fail) throws Exception {
+		var failTest = fail ? "[ \"$*\" = \"--batch-mode test\" ] && exit 7\n" : "";
+		return repository(sources, name, "#!/bin/sh\necho fixture-$*\n" + failTest + "exit 0\n");
+	}
+
+	private static String repository(Path sources, String name, String wrapper) throws Exception {
 		var path = Files.createDirectories(sources.resolve("fixture").resolve(name));
 		command(path, null, "git", "init", "--quiet");
 		var pom = "<project/>\n";
-		var failTest = fail ? "[ \"$*\" = \"--batch-mode test\" ] && exit 7\n" : "";
-		var wrapper = "#!/bin/sh\necho fixture-$*\n" + failTest + "exit 0\n";
 		var input = "commit refs/heads/main\n"
 				+ "committer Fixture <fixture@example.invalid> 1767225600 +0000\n"
 				+ "data 7\nfixture\n"

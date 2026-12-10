@@ -151,6 +151,27 @@ func TestReportFailedOnTimeoutLeavesTheExitCodeAbsent(t *testing.T) {
 	}
 }
 
+func TestReportRunTimeoutPreservesTheExplicitCause(t *testing.T) {
+	controlPlane := newRecordingControlPlane(applied(runnerv1.JobLifecycleState_JOB_LIFECYCLE_FAILED))
+	reporter, _ := startReporter(t, controlPlane, reportTimeout)
+
+	report := Failed("job-1", testStartedAt, testCompletedAt, nil, FailureRunTimeout, "job exceeded its time budget")
+
+	if _, err := reporter.Report(context.Background(), report); err != nil {
+		t.Fatalf("Report() returned an error: %v", err)
+	}
+
+	request := controlPlane.onlyRequest(t)
+	if request.GetResult().GetFailureReason() != runnerv1.JobExecutionFailureReason_JOB_EXECUTION_FAILURE_RUN_TIMEOUT {
+		t.Errorf("FailureReason = %s, want JOB_EXECUTION_FAILURE_RUN_TIMEOUT", request.GetResult().GetFailureReason())
+	}
+	if request.GetResult().ExitCode != nil {
+		// A stopped command produced no code; an absent code must stay absent
+		// so the Control Plane never reads it as a successful 0.
+		t.Errorf("ExitCode = %d, want it to be absent", request.GetResult().GetExitCode())
+	}
+}
+
 func TestReportFailedOnCancellationReportsTheCancelledReason(t *testing.T) {
 	controlPlane := newRecordingControlPlane(applied(runnerv1.JobLifecycleState_JOB_LIFECYCLE_FAILED))
 	reporter, _ := startReporter(t, controlPlane, reportTimeout)

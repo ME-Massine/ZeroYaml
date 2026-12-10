@@ -53,12 +53,44 @@ func TestSubmitRejectsAJobBeyondTheConcurrencyLimit(t *testing.T) {
 	if err := dispatcher.Submit(newTestJob()); err != nil {
 		t.Fatalf("first Submit() returned an error: %v", err)
 	}
-	if err := dispatcher.Submit(newTestJob()); !errors.Is(err, ErrAtCapacity) {
+	second := newTestJob()
+	second.JobId = "job-2"
+	if err := dispatcher.Submit(second); !errors.Is(err, ErrAtCapacity) {
 		t.Errorf("second Submit() error = %v, want ErrAtCapacity", err)
 	}
 
 	close(executor.release)
 	closeDispatcher(t, dispatcher)
+}
+
+func TestCancelSignalsTheActiveJobWithoutStartingADuplicate(t *testing.T) {
+	executor := &lifetimeExecutor{started: make(chan struct{})}
+	reporter := &recordingReporter{}
+	dispatcher := newTestDispatcher(context.Background(), executor, reporter, 1)
+	job := newTestJob()
+
+	if err := dispatcher.Submit(job); err != nil {
+		t.Fatal(err)
+	}
+	<-executor.started
+	if err := dispatcher.Submit(job); err != nil {
+		t.Fatalf("duplicate Submit() returned %v", err)
+	}
+	if dispatcher.Cancel("another-job") {
+		t.Fatal("cancellation matched a different job")
+	}
+	if !dispatcher.Cancel(job.JobId) {
+		t.Fatal("cancellation missed the active job")
+	}
+	closeDispatcher(t, dispatcher)
+
+	reports := reporter.all()
+	if len(reports) != 2 || reports[1].FailureReason != jobstatus.FailureCancelled {
+		t.Fatalf("reports = %+v, want one running and one cancellation report", reports)
+	}
+	if dispatcher.Cancel(job.JobId) {
+		t.Fatal("completed cleanup left an active cancellation entry")
+	}
 }
 
 func TestSubmitFreesTheSlotWhenAnExecutionEnds(t *testing.T) {
@@ -432,4 +464,28 @@ func newTestJob() *runnerv1.JobSpecification {
 			WorkingDirectory: ".",
 		},
 	}
+}
+
+func TestIncompleteCleanupQuarantinesRunnerCapacity(t *testing.T) {
+	executor := newScriptedExecutor(sandbox.Result{Outcome: sandbox.OutcomeExecutionError, CleanupIncomplete: true, Message: "cleanup incomplete"})
+	close(executor.release)
+	reporter := &recordingReporter{}
+	dispatcher := newTestDispatcher(context.Background(), executor, reporter, 1)
+	if err := dispatcher.Submit(newTestJob()); err != nil {
+		t.Fatal(err)
+	}
+	reporter.waitForReports(t, 2)
+	if !dispatcher.Cancel("job-1") {
+		t.Fatal("incomplete cleanup lost its cancellation entry")
+	}
+	if err := dispatcher.Submit(newTestJob()); !errors.Is(err, ErrQuarantined) {
+		t.Fatalf("Submit = %v, want quarantined Runner", err)
+	}
+	if len(dispatcher.slots) != 1 {
+		t.Fatal("incomplete cleanup released capacity")
+	}
+	if reporter.all()[1].FailureReason != jobstatus.FailureExecutionError {
+		t.Fatal("cleanup failure was not propagated")
+	}
+	closeDispatcher(t, dispatcher)
 }
