@@ -8,6 +8,8 @@ Phase gate: work in a later phase is locked until the current phase parent issue
 
 ## Current state
 
+The documentation follow-up to PR #269 aligns `CLAUDE.md` with the one-approval merge policy in `AGENTS.md`.
+
 The README architecture and onboarding refresh (#293, PR #294) is merged into `main`.
 
 The README branding update (#292, PR #291) adds the supplied ZeroYAML banner to the repository landing page. This documentation-only change does not advance Phase 3 or change runtime behavior.
