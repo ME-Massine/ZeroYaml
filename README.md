@@ -20,7 +20,7 @@
 
 ZeroYAML is an event-driven CI/CD platform that infers executable pipelines from a connected Git repository instead of requiring developers to author workflow YAML. It separates orchestration from execution: a Java control plane decides what runs and when, while a Go runner executes jobs in Docker containers.
 
-The current end-to-end implementation supports signed GitHub branch-push events and deterministic Maven pipeline inference. Other build systems, a broader user-facing API and additional lifecycle controls are not yet advertised as released features.
+The current end-to-end implementation supports signed GitHub branch-push events and deterministic Maven pipeline inference.
 
 ## Capabilities
 
@@ -28,7 +28,7 @@ The current end-to-end implementation supports signed GitHub branch-push events 
 | --- | --- |
 | GitHub integration | Signed push webhook verification and normalized repository events |
 | Pipeline inference | Root `pom.xml` detection; ordered build and test steps; unsupported or ambiguous repositories reported explicitly |
-| Orchestration | Versioned execution plans, dependency-aware scheduling and validation before dispatch |
+| Orchestration | Versioned execution plans, dependency-aware scheduling, plan validation, run cancellation, deadlines and bounded dispatch retries |
 | Runner management | Registration, heartbeat-based liveness and healthy Docker-capable runner selection |
 | Execution | Isolated Docker jobs, revision checkout, workspace cleanup and execution status reporting |
 | Persistence | PostgreSQL-backed repository metadata, runs and job states |
@@ -189,10 +189,11 @@ ZeroYAML/
 | --- | --- |
 | 1 — Foundation & core runtime | Complete |
 | 2 — GitHub integration & first end-to-end pipeline | Complete |
-| 3 — Pipeline lifecycle & job orchestration | In progress |
-| 4–7 | Planned; gated by completion of Phase 3 |
+| 3 — Pipeline lifecycle & job orchestration | Complete |
+| 4 — Developer feedback, logs & artifacts | Active |
+| 5–7 | Planned; gated by completion of Phase 4 |
 
-Cancellation, timeouts and retries are tracked in [#171](https://github.com/MohamedMBG/ZeroYaml/issues/171). The [project progress log](docs/project-progress.md) is the source of truth for merged capabilities and open work.
+The [project progress log](docs/project-progress.md) records completed work and the current phase gate.
 
 ## Documentation
 

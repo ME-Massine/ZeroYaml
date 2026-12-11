@@ -298,11 +298,12 @@ Expected during startup:
 
 - Flyway applies `V1__create_repository_connection.sql`,
   `V2__create_pipeline_run_and_job.sql`,
-  `V3__allow_job_assignment_before_start.sql`, and
-  `V4__add_step_dependencies_and_skipped_jobs.sql` before the service accepts
-  traffic, and logs `Successfully applied 4 migrations to schema "public", now
-  at version v4` on a fresh database. Later starts log `Schema "public" is up
-  to date. No migration necessary.`;
+  `V3__allow_job_assignment_before_start.sql`,
+  `V4__add_step_dependencies_and_skipped_jobs.sql`,
+  `V5__record_pipeline_run_lifecycle.sql`, and
+  `V6__backfill_terminal_runs_and_bound_cancellation.sql` before the service
+  accepts traffic. A fresh database reaches schema version 6. Later starts
+  report that the schema is up to date;
 - the HTTP port is bound on `8080`, the Spring Boot default, because
   `application.properties` sets no `server.port`. When another process already
   holds `8080`, set `SERVER_PORT` in this shell before starting and use that
@@ -587,7 +588,7 @@ INFO  i.z.c.e.JobExecutionStatusRecorder       : Job <build-job> reported SUCCEE
 INFO  i.z.c.orchestration.PipelineProgression  : Dispatched job <test-job> (pipeline <pipeline> step 2 'test') to runner local-runner instance <instance>
 INFO  i.z.c.e.JobExecutionStatusRecorder       : Job <test-job> reported RUNNING by runner local-runner instance <instance>: Job <test-job> is running
 INFO  i.z.c.e.JobExecutionStatusRecorder       : Job <test-job> reported SUCCEEDED by runner local-runner instance <instance>: Job <test-job> reached SUCCEEDED
-INFO  i.z.c.orchestration.PipelineProgression  : Pipeline <pipeline> finished: 2 steps, 2 succeeded, 0 failed, 0 cancelled, 0 skipped
+INFO  i.z.c.o.PipelineRunLifecycle            : Pipeline run <run-id> finished with SUCCEEDED (null)
 ```
 
 The controller logs `Accepted` only after the delivery handler has queued the
@@ -682,10 +683,10 @@ docker ps -a --filter label=io.zeroyaml.managed=true
 docker volume ls --filter label=io.zeroyaml.managed=true
 ```
 
-Both post-run commands are expected to list nothing. Every container and the
-workspace volume of each step are removed whether its command succeeded,
-failed, timed out, or was cancelled. The workspace strategy, resource bounds,
-result mapping, and known limits are documented in
+Both post-run commands are expected to list nothing. The Runner removes each
+step's containers and workspace volume after success, failure, timeout, or
+cancellation. If bounded cleanup retries fail, it quarantines itself and leaves
+labels for operator cleanup. See the workspace strategy and resource bounds in
 [`runner-execution-sandbox.md`](./architecture/runner-execution-sandbox.md).
 
 ### 7.3 Failure path
@@ -726,8 +727,8 @@ Adding `failure_message` to the query shows `job command exited with code 7`.
 The rows of the passing commit are unchanged, because the new commit is a new
 pipeline. The Control Plane logs `Job <test-job> reported FAILED by runner
 local-runner instance <instance>: Job <test-job> reached FAILED` and then
-`Pipeline <pipeline> finished: 2 steps, 1 succeeded, 1 failed, 0 cancelled, 0
-skipped`. The Runner logs the failure at `WARN` with the message, and
+`Pipeline run <run-id> finished with FAILED (NON_ZERO_EXIT)`. The Runner logs
+the failure at `WARN` with the message, and
 the terminal report is acknowledged with the failure reason:
 
 ```text
@@ -748,7 +749,7 @@ in the `job` table.
 
 | Change | Expected |
 | --- | --- |
-| Run only the `curl` command of [Section 7.1](#71-signed-local-delivery) again, which resends the same bytes, digest, and delivery identifier | The log repeats the creation and mapping lines, in this order: `Pipeline <pipeline>: all 2 Jobs were already recorded`, then `maps to pipeline <pipeline> with 2 steps`, and the `finished` line with the recorded counts, for a passing commit `finished: 2 steps, 2 succeeded, 0 failed, 0 cancelled, 0 skipped`. The `recorded 2 of 2 Jobs` line does not appear, no row is added, and nothing is dispatched. Job creation is idempotent and progression finds every step already terminal |
+| Run only the `curl` command of [Section 7.1](#71-signed-local-delivery) again, which resends the same bytes, digest, and delivery identifier | The log repeats the creation and mapping lines, in this order: `Pipeline <pipeline>: all 2 Jobs were already recorded`, then `maps to pipeline <pipeline> with 2 steps`. The persisted run and its Jobs retain their terminal states, with no additional rows or dispatches |
 | `after` set to a commit that has no file in the fixture directory, signed again | `WARN ... No pipeline for push delivery <delivery> of local/demo at <commit>: GitHub API found no readable tree for the pushed commit of local/demo (status 404)`; no row |
 | Connection set to `SUSPENDED`: `UPDATE repository_connection SET status = 'SUSPENDED', status_changed_at = now() WHERE owner = 'local' AND name = 'demo';` | `INFO ... Push delivery <delivery> for local/demo is ignored: the connection is SUSPENDED`; no row. Set `status = 'ACTIVE'` the same way to resume |
 | No connection row for the repository | `INFO ... Push delivery <delivery> for local/demo is ignored: the repository is not connected`; no row |
@@ -1062,13 +1063,15 @@ mirrored to the Runner as `JobLifecycleState`):
 | `RUNNING` | The Runner reported `JOB_EXECUTION_RUNNING` | An accepted `RunJob`, then a running report | While a step executes ([Section 7.2](#72-follow-the-pipeline-state)); a report for an unrecorded Job is refused as `unknown_job` instead ([Section 8.1](#81-dispatch-an-unrecorded-job)) |
 | `SUCCEEDED` | The command exited `0` | Terminal report `JOB_EXECUTION_SUCCEEDED` | Both steps of the passing fixture ([Section 7.2](#72-follow-the-pipeline-state)) |
 | `FAILED` | Non-zero exit, timeout, cancellation, or execution error | Terminal report `JOB_EXECUTION_FAILED` with a failure reason | `test` of the failing fixture, `NON_ZERO_EXIT` with exit code `7` ([Section 7.3](#73-failure-path)) |
-| `CANCELLED` | The Control Plane stopped the Job | A Control Plane decision after a permanent dispatch refusal or when a queued, unassigned Job has an unsuccessful prerequisite. A Runner reports a cancelled execution as `FAILED` with reason `cancelled` | When a dispatch is refused, for example with `FAILED_PRECONDITION` ([Troubleshooting](#pipeline-orchestration)) |
+| `CANCELLED` | The Control Plane stopped the Job | A Control Plane decision after a permanent dispatch refusal, on a pending Job during a run stop, or when a queued, unassigned Job has an unsuccessful prerequisite. A Runner reports a cancelled execution as `FAILED` with reason `cancelled` | When a dispatch is refused, for example with `FAILED_PRECONDITION` ([Troubleshooting](#pipeline-orchestration)) |
 | `SKIPPED` | The Job never ran, because a step it depends on ended without success | A Control Plane decision on a `CREATED` Job; a Runner never reports it | `test` when `build` fails or is cancelled ([Section 7.3](#73-failure-path)) |
 
-A pipeline has no status column of its own. It has succeeded when every step
-is `SUCCEEDED`, and it has failed when one step is `FAILED`, `CANCELLED`, or
-`SKIPPED`; the Control Plane logs `Pipeline <pipeline> finished: <n> steps, ...`
-with the number of steps in each terminal state in both cases.
+The `pipeline_run` table stores run status, stop reason, failure code, and
+completion time. The passing fixture reaches `SUCCEEDED`, and the fixture with
+a failing test reaches `FAILED`. An operator stop ends a run as `CANCELLED` with
+`USER_CANCELLED`. A run deadline ends it as `FAILED` with `RUN_TIMEOUT`. See
+[run deadlines, cancellation, and retries](./architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries)
+for the operator API and the treatment of in-flight Jobs.
 
 A report is applied only when it advances the Job. A duplicate, late, or
 contradicting report is answered `duplicate`, `unknown_job`, or `conflict` and
@@ -1096,13 +1099,11 @@ is different: its `runner_id` has an entry, owned by the earlier instance, so
 the liveness reported is that instance's.
 
 Runner selection ([#24](https://github.com/MohamedMBG/ZeroYaml/issues/24))
-consumes liveness at every dispatch: only a `HEALTHY` Runner that passed its
-startup Docker probe is selected. No HTTP endpoint or metric reports liveness,
-so locally it shows in two ways. On the Runner side, an accepted registration
-line followed by no heartbeat warnings means `HEALTHY`. On the Control Plane
-side, a step that finds no such Runner logs `Job <job> (pipeline <pipeline>
-step <n>) stays queued: ...` and is retried by a scan every five seconds. The
-derivation itself is covered by the Control Plane `registration` tests
+checks liveness, Docker capability, and the latest admission readiness reported
+by the Runner. A step without an eligible Runner logs `Job <job> (pipeline
+<pipeline> step <n>) stays queued: ...`. The Control Plane scans open runs every
+five seconds until the run deadline. The Control Plane `registration` tests
+cover how liveness is derived
 ([Section 11](#11-automated-coverage)).
 
 ### Persistence checks
@@ -1110,8 +1111,9 @@ derivation itself is covered by the Control Plane `registration` tests
 | Check | Command | Expected |
 | --- | --- | --- |
 | Schema applied | `docker exec -i zeroyaml-postgres psql -U zeroyaml -d zeroyaml -c "\dt"` | `repository_connection`, `pipeline_run`, `job`, and Flyway's `flyway_schema_history` |
-| Migration recorded | `... -c "SELECT version, description, success FROM flyway_schema_history;"` | `1`, `2`, `3`, and `4`, each with `success = t` |
+| Migration recorded | `... -c "SELECT version, description, success FROM flyway_schema_history;"` | Versions `1` through `6`, each with `success = t` |
 | Connection row | `... -c "SELECT provider, owner, name, status FROM repository_connection;"` | The row from [Section 6](#6-connect-a-repository) |
+| Pipeline run outcomes | `... -c "SELECT id, status, stop_reason, failure_code, completed_at FROM pipeline_run ORDER BY id;"` | The passing fixture is `SUCCEEDED`, the failing fixture is `FAILED`, and both have a completion time |
 | Connection and Jobs survive a database restart | `docker compose -f ./infra/compose.yaml down`, then `up -d postgres`, then repeat the row check and count the `job` rows | The rows are still present, because `down` without `-v` removes the container and keeps the `postgres-data` volume |
 | Recorded Job state survives a Control Plane restart | `... -c "SELECT id, status, started_at, completed_at FROM job;"` before and after restarting the Control Plane | The rows from [Section 7](#7-trigger-the-supported-push-scenario), and from [Section 8.2](#82-record-the-job-first-and-follow-its-state) if it ran, are unchanged |
 
@@ -1279,10 +1281,10 @@ after a `202`. The webhook response never reports these outcomes.
 | `No pipeline for push delivery ...: GitHub API refused access ... (status 403)` | A real GitHub listing was refused | Supply a read-only `ZEROYAML_GITHUB_API_TOKEN`, or wait if the cause is the rate limit |
 | `Push delivery <delivery> was rate limited; a retry is scheduled` | GitHub answered the listing with an identified rate limit | Nothing; the Control Plane retries in process at most twice, with a growing delay |
 | `Push delivery <delivery> was rate limited and cannot be retried automatically; redeliver it later` | The retries are used up, the retry wait exceeds 12 hours, or the retry queue is full | Redeliver the push from **Recent Deliveries** once the limit resets, preferably with a read-only `ZEROYAML_GITHUB_API_TOKEN`. A Control Plane restart also drops a scheduled retry |
-| `Job <job> (pipeline <pipeline> step 1) stays queued: ...` | No `HEALTHY` Runner that passed its Docker probe is registered | Start or restart the Runner as in [Section 4.4](#44-runner); a scan retries the step every five seconds, without a redelivery |
-| `Job <job> (...) is cancelled: runner refused the job with FAILED_PRECONDITION; dispatching it again to this runner cannot succeed` | The location from `ZEROYAML_GITHUB_REPOSITORY_LOCATION_TEMPLATE` is not below `ZEROYAML_RUNNER_LOCAL_SOURCE_ROOT`, the root is unset, or the scheme is unsupported | Align the template and the root, restart the affected process, and push a new commit; the cancelled Jobs of that commit are not re-dispatched by a redelivery. The Runner log names the exact refusal ([Docker](#docker)) |
-| `Job <job> (...) is cancelled: runner <id> instance <id> accepted the job, but it was assigned to runner ...` | `zeroyaml.runner.host` and `zeroyaml.runner.port` reach a different Runner process than the one registered | Run one Runner, at the address the Control Plane dispatches to (`localhost:50051` by default) |
-| `Dispatch of job <job> ... ended with DEADLINE_EXCEEDED; it stays queued and assigned` | The Runner did not acknowledge within `zeroyaml.runner.dispatch-deadline` | The Job is not resent automatically, because the Runner may be running it. Recovery is Phase 5 work ([#210](https://github.com/MohamedMBG/ZeroYaml/issues/210)); locally, push a new commit |
+| `Job <job> (pipeline <pipeline> step 1) stays queued: ...` | No registered Runner meets the liveness, Docker capability, and admission readiness criteria | Check Runner startup and heartbeat logs as in [Section 4.4](#44-runner). The periodic scan rechecks eligibility within the run deadline |
+| `Job <job> ended after <n> dispatch attempts (DISPATCH_FAILED_PRECONDITION)` | The location from `ZEROYAML_GITHUB_REPOSITORY_LOCATION_TEMPLATE` is not below `ZEROYAML_RUNNER_LOCAL_SOURCE_ROOT`, the root is unset, or the scheme is unsupported | Align the template and the root, restart the affected process, and push a new commit; the cancelled Jobs of that commit are not re-dispatched by a redelivery. The Runner log names the exact refusal ([Docker](#docker)) |
+| `Job <job> ended after <n> dispatch attempts (DISPATCH_RUNNER_MISMATCH)` | `zeroyaml.runner.host` and `zeroyaml.runner.port` reach a different Runner process than the one registered | Run one Runner, at the address the Control Plane dispatches to (`localhost:50051` by default) |
+| `Dispatch of job <job> ... ended with DEADLINE_EXCEEDED; it stays queued and assigned` | The Runner did not acknowledge within `zeroyaml.runner.dispatch-deadline` | The Control Plane keeps the assignment because the Runner may already be executing the Job. If no report arrives, it settles the Job after the execution deadline and cleanup grace. See [dispatch recovery](./architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries) |
 | `build` of a real repository fails with `NON_ZERO_EXIT`, exit code `127` when the repository has no `mvnw` | The default `alpine:3.22` Job image has neither a JDK for the Maven wrapper nor `mvn` | Set `ZEROYAML_RUNNER_JOB_IMAGE` to a pinned image with JDK 21, as in [Section 7.5](#75-delivery-from-github-itself); the fixture wrapper needs neither |
 
 ### gRPC

@@ -1,14 +1,14 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-10 (Phase 3: PR #290 third review fixes)
+Last updated: 2026-12-10 (Phase 3 closeout and Phase 4 handoff)
 
-Current phase: 3
+Current phase: 4
 
 Phase gate: work in a later phase is locked until the current phase parent issue and every issue labeled with the current phase are closed. Advance this value by one only after the gate is satisfied.
 
 ## Current state
 
-Prepared a documentation-only README refresh describing the existing architecture, supported pipeline lifecycle, technology stack and local test entry points. No runtime or phase changes.
+The README architecture and onboarding refresh (#293, PR #294) is merged into `main`.
 
 The README branding update (#292, PR #291) adds the supplied ZeroYAML banner to the repository landing page. This documentation-only change does not advance Phase 3 or change runtime behavior.
 
@@ -16,9 +16,11 @@ Phase 1 — Foundation & Core Runtime is complete. Issue #33 and every child iss
 
 Phase 2 — GitHub Integration & First E2E Pipeline is complete (parent issue #34). The webhook endpoint (#16), signature verification (#17), repository connection model (#18), PostgreSQL repository metadata (#19), GitHub event normalization (#20), minimal pipeline model (#21), deterministic pipeline inference (#22), executable Job creation (#23, pull request #275), minimal healthy Runner selection (#24), Runner Docker sandbox (#25), execution status reporting (#27), execution/Job state persistence (#28, pull request #277), Job lifecycle event publishing (#29, pull request #278), Runner job logs (#26, pull request #276), first end-to-end scenario (#30, pull request #281), and the automated first-pipeline end-to-end test (#31, pull request #282) are merged into `main`. The local workflow runbook for #32 is merged through pull requests #267, #279, and #283; #283 aligns it with the #31 test and referenced #32 without closing it, and #32 was closed as completed on 2026-11-17 with its unexecuted runbook paths recorded as unverified. The bounded Runner-facing gRPC endpoint for #280 is merged through pull request #284. Issue #280, every other Phase 2 issue, and the parent issue #34 are closed.
 
-Phase 3 — Pipeline Lifecycle & Job Orchestration is the active delivery phase. The versioned execution model (#169, PR #285), dependency-aware scheduling (#170, PR #287), workspace isolation and cleanup (#172, PR #286), and plan validation before dispatch (#173, PR #288) are merged into `main`, and all four issues are closed. Cancellation, timeouts, and retry (#171) and the Phase 3 parent issue (#168) remain open. Phases 4-7 remain locked backlog.
+Phase 3 — Pipeline Lifecycle & Job Orchestration is complete. The versioned execution model (#169, PR #285), dependency-aware scheduling (#170, PR #287), workspace isolation and cleanup (#172, PR #286), plan validation before dispatch (#173, PR #288), and cancellation, timeouts, and bounded retries (#171, PR #290) are merged into `main`. The Phase 3 parent (#168) and every issue labeled `phase:3` are closed.
 
-The status-reporting path for issue #27 is merged into `main`. `JobExecutionStatusService.ReportJobStatus` carries execution facts from a Runner back to the Control Plane, which owns authoritative Job state: a running report starts a queued Job, a terminal report completes it as succeeded or failed with a reason and, where available, an exit code. Duplicate, late, and contradicting reports are answered explicitly and never change recorded state, and a terminal report repeats the execution start time so a lost running report cannot strand a finished execution. Registration and execution-status RPCs share the existing `zeroyaml.registration.port` endpoint; the proposed #26 Job log service uses a separate mTLS listener. Since #25, the Runner sends these reports for every execution it starts.
+Phase 4 — Developer Feedback, Logs & Artifacts is the active delivery phase. The parent issue is #174. Phases 5–7 remain locked.
+
+The status-reporting path for issue #27 is merged into `main`. `JobExecutionStatusService.ReportJobStatus` carries execution facts from a Runner back to the Control Plane, which owns authoritative Job state: a running report starts a queued Job, a terminal report completes it as succeeded or failed with a reason and, where available, an exit code. Duplicate, late, and contradicting reports are answered explicitly and never change recorded state, and a terminal report repeats the execution start time so a lost running report cannot strand a finished execution. Registration and execution-status RPCs share the existing `zeroyaml.registration.port` endpoint; the Job log service (#26) uses a separate mTLS listener. Since #25, the Runner sends these reports for every execution it starts.
 
 The GitHub webhook endpoint for issue #16 is merged into `main`. `POST /webhooks/github` validates the delivery envelope (event and delivery headers, JSON content type, a bounded payload that opens a JSON object), answers `push` with `202 Accepted` and hands the raw body and GitHub headers to a `GitHubWebhookDeliveryHandler`, and answers `ping` and every other event `200 OK` as ignored without starting work. Since issue #20 merged through pull request #265, the handler normalizes verified branch pushes into internal repository events behind that boundary.
 
@@ -26,7 +28,7 @@ Webhook signature verification for issue #17 is merged into `main`. The ingress 
 
 The repository connection model for issue #18 is merged into `main`. It adds the `io.zeroyaml.controlplane.domain.repository` package only.
 
-Connected repository persistence for issue #19 is merged into `main` (pull request #264). The Control Plane stores `RepositoryConnection` in PostgreSQL: a Flyway migration (`V1__create_repository_connection.sql`) creates the `repository_connection` table at startup, `JdbcRepositoryConnectionStore` implements the `RepositoryConnectionStore` port with `JdbcClient`, and `RepositoryConnectionService` connects, reads, and changes connections. A unique constraint on the canonical `(provider, owner, name)` identity rejects a duplicate connection deterministically as `DuplicateRepositoryConnectionException`, including under concurrent connects, and updates run under a `SELECT ... FOR UPDATE` row lock so concurrent changes are serialized and a failed change writes nothing. Only the webhook secret reference is stored, never secret material. The datasource is externalized through `ZEROYAML_DATABASE_URL`, `ZEROYAML_DATABASE_USERNAME`, and `ZEROYAML_DATABASE_PASSWORD` (no default), with 5-second connection and statement timeouts. No caller uses the service yet; webhook event normalization (#20) and pipeline inference (#22) are its first consumers.
+Connected repository persistence for issue #19 is merged into `main` (pull request #264). The Control Plane stores `RepositoryConnection` in PostgreSQL: a Flyway migration (`V1__create_repository_connection.sql`) creates the `repository_connection` table at startup, `JdbcRepositoryConnectionStore` implements the `RepositoryConnectionStore` port with `JdbcClient`, and `RepositoryConnectionService` connects, reads, and changes connections. A unique constraint on the canonical `(provider, owner, name)` identity rejects a duplicate connection deterministically as `DuplicateRepositoryConnectionException`, including under concurrent connects, and updates run under a `SELECT ... FOR UPDATE` row lock so concurrent changes are serialized and a failed change writes nothing. Only the webhook secret reference is stored, never secret material. The datasource is externalized through `ZEROYAML_DATABASE_URL`, `ZEROYAML_DATABASE_USERNAME`, and `ZEROYAML_DATABASE_PASSWORD` (no default), with 5-second connection and statement timeouts. Webhook event normalization (#20) and pipeline inference (#22) use the stored connection.
 
 The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runner whose Docker daemon answers at startup and whose registration was accepted reports `accepting_work = true`, and each accepted `RunJob` starts a background execution: a workspace volume, a checkout container that fetches the dispatched revision, and a Job container that runs the dispatched command as its entrypoint in the dispatched working directory, under memory, process-count, and `no-new-privileges` bounds and a configurable timeout. Every container and the volume are removed on success, failure, timeout, and cancellation, and each execution sends a running and a terminal status report through the issue #27 reporter. Job image and timeout are Runner configuration because the `runner.v1` contract does not carry them yet.
 
@@ -191,24 +193,19 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   - A later Windows rerun failed the end-to-end test with the Runner warning `job output final marker was not acknowledged`. Diagnosed cause: grpc-go's DNS resolver also queries the `_grpc_config.localhost` TXT record when the target is a host name, and on that Windows machine the query waited about 11 s for a DNS timeout. The first Job's log records and final marker therefore missed their 5 s close bound; IP-literal targets skip DNS and were unaffected. The Runner's Job log client now disables DNS service-config lookup, which ZeroYAML does not use, and the warning now includes the gRPC status code and whether the close deadline expired, without the remote error message. With the fix, `FirstPipelineEndToEndTest` passed on Windows, and CI run 43492641171 passed it on Linux.
   - On Windows, `ZEROYAML_E2E_TESTS=1` with Control Plane `.\mvnw.cmd --batch-mode verify` passed 505 tests in an isolated source copy; Runner `go test ./...` also passed. The first image pull timed out, and the test passed after the checkout image was pulled. The fixture uses a simulated Maven wrapper and does not contact GitHub or download project dependencies.
 
+- Issue #171, run cancellation, timeouts, and retries, merged through PR #290. V5 persists run outcomes and stop requests. V6 backfills terminal runs and adds a persisted cancellation cooldown. The operator API can stop active work over an authenticated Runner RPC. Job and run deadlines bound execution. The Control Plane retries explicit transient Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after the deadline and cleanup grace. See [Pipeline orchestration](./architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries).
+  - PR #290 passed the Runner, Control Plane, progress-file, phase-gate, secret-scan, and static-analysis checks.
+
 ## In progress
 
-- PR #290 local merge resolution retains the upstream README refresh together with pipeline-run documentation. The merge commit and publishing remain pending user action.
-
-
-- PR #290 third-review fixes are local and unmerged. Cleanup uses bounded retries before quarantine, and heartbeat/GetInfo expose admission readiness. Cancellation RPCs use a separate bounded executor and persisted cooldown. V6 backfills historical terminal runs. Expired dispatches and lost confirmed reports have explicit timeout reasons. Operator authentication precedes path parsing, and bearer schemes are case-insensitive.
-- Local third-review verification passed with 656 Maven tests and no skips using ZEROYAML_E2E_TESTS=1, Docker-enabled Go tests, go vet, protobuf regeneration comparison, and whitespace checks. Deploy the updated Runner before enabling the new Control Plane behavior. The five-second execution skew allowance and 30-second cancellation signal cooldown are documented.
-
-
-- PR #290 second review fixes are local and unmerged. Capacity waits within the run deadline without charging the transient-failure budget. Quarantine has an explicit rejection reason. Failed-create cleanup accepts confirmed resource absence. Runner reports preserve the first timeout cause across cleanup and clock differences. Cancellation key validation is centralized per service, disabled cancellation is silent, and the README progress text from main is retained.
-- Implemented #171 locally for review. V5 persists run outcomes and stop requests, and the operator API can cancel active work over the authenticated Runner RPC. Per-Job and per-run deadlines bound execution and trigger sandbox cleanup. The Control Plane retries explicit Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after their deadline and cleanup grace. Issue #171 and Phase 3 parent #168 remain open.
+- Phase 4 implementation issues #175–#179 were in Backlog at the handoff.
 
 ## Roadmap
 
 - Phase 1 — Foundation & Core Runtime: complete.
 - Phase 2 — GitHub Integration & First E2E Pipeline: complete.
-- Phase 3 — Pipeline Lifecycle & Job Orchestration: active delivery phase.
-- Phase 4 — Developer Feedback, Logs & Artifacts: locked.
+- Phase 3 — Pipeline Lifecycle & Job Orchestration: complete.
+- Phase 4 — Developer Feedback, Logs & Artifacts: active delivery phase.
 - Phase 5 — Reliability & Recovery: locked.
 - Phase 6 — Scale, Isolation & Security: locked.
 - Phase 7 — Production Deployment & Operations: locked.
@@ -222,7 +219,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Provide a read-only `ZEROYAML_GITHUB_API_TOKEN` wherever private repositories are connected. Without it, the Git Trees API answers `404` and no Jobs are created.
 - Carry the Job image in the `runner.v1` contract when image selection moves to the Job definition. #171 supplies an execution deadline.
 - Create the `zeroyaml.job-lifecycle.v1` topic with chosen partitions and retention in any environment other than local before enabling publication there.
-- Review #171 and verify deployment with matching cancellation keys. Close Phase 3 after #171 and parent #168 are closed.
+- Verify deployment with matching cancellation keys after updating the Runner, before enabling the operator API.
 
 ## Risks and blockers
 
@@ -250,7 +247,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - A verified delivery can still be replayed: identical redeliveries normalize to equal events, but ingress does not suppress or persist delivery IDs. Durable duplicate handling is tracked as issue #203.
 - The continuous runbook scenario was executed by hand once, on Windows on 2026-11-16, with the Runner in a container instead of `go run` on the host. Its new bash blocks have not been executed anywhere, no runbook block has been run on Linux or macOS, and the delivery from GitHub itself (Section 7.5) has never been executed; the runbook marks each of these. `FirstPipelineEndToEndTest` exercises the same fixture shape in CI, but no automated check asserts the runbook's own commands, log lines, or response codes, so a behavior change can leave it stale until the next manual run.
 - A Runner restarted after an accepted registration is rejected with an identity conflict until the Control Plane restarts, because each Runner process generates a new instance identifier and the in-memory registry never releases the earlier one. The runbook documents the workaround; releasing or replacing a stale registration is tracked as issue #271.
-- The #24 selector checks liveness and startup Docker capability only; current readiness, capacity, and network reachability are not reported by the existing heartbeat. Dispatch still reaches one configured endpoint (`zeroyaml.runner.host`, `zeroyaml.runner.port`). The #30 implementation enforces the selection against that endpoint: an acknowledgment from any Runner process other than the selected one cancels the Job. Routing to several Runners needs its own issue.
+- Runner selection checks liveness, Docker capability, and the latest admission readiness when the Runner reports it. Capacity refusals are handled at dispatch. Dispatch still reaches one configured endpoint (`zeroyaml.runner.host`, `zeroyaml.runner.port`). The #30 implementation enforces the selection against that endpoint: an acknowledgment from any Runner process other than the selected one cancels the Job. Routing to several Runners needs its own issue.
 - Job creation for #23 is idempotent across Control Plane restarts because the #28 store makes recorded Jobs durable. A changed plan for a revision still records new Jobs beside the earlier plan; deciding whether to stop or supersede them belongs to Phase 3. The webhook path calls Job creation, so a redelivered push records no new Jobs.
 - Pushes awaiting plan creation still need redelivery after a restart. #171 scans stored open runs to recover progression and cancellation independently of the process-local queue.
 - Every pipeline step runs with the Runner image. #171 applies the earlier of the local timeout and the dispatched deadline. The default `alpine:3.22` image has no JDK. Set `ZEROYAML_RUNNER_JOB_IMAGE` to an image that provides one for Maven.

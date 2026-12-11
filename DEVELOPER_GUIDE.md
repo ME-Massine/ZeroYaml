@@ -42,7 +42,7 @@ GitHub Repository
          Docker
 ```
 
-Supporting infrastructure will include PostgreSQL, Redis, and Kafka.
+The local Docker Compose configuration provides PostgreSQL, Redis, and Kafka.
 
 ---
 
@@ -55,6 +55,7 @@ ZeroYAML/
 |
 |-- control-plane/          # Java/Spring Boot control plane
 |-- runner/                 # Go execution runner
+|-- proto/                  # Shared gRPC contracts
 |-- infra/                  # Local infrastructure and Docker configuration
 |-- docs/                   # Architecture and engineering documentation
 |   `-- architecture/
@@ -73,22 +74,7 @@ Each top-level directory represents a different responsibility. Avoid mixing res
 control-plane/
 ```
 
-The Control Plane is the **brain of ZeroYAML**.
-
-It will eventually be responsible for:
-
-- receiving API requests;
-- receiving GitHub webhooks;
-- understanding pipeline definitions;
-- coordinating pipeline execution;
-- scheduling jobs;
-- keeping execution state;
-- selecting runners;
-- communicating with runners;
-- storing persistent application data;
-- publishing and consuming system events.
-
-The Control Plane **does not execute user builds directly**. Execution belongs to the Runner.
+The Control Plane receives signed GitHub pushes, infers and validates pipeline plans, schedules Jobs, and coordinates execution with the Runner. It records repository metadata, runs, and Job state in PostgreSQL and can publish Job lifecycle events to Kafka.
 
 Technology:
 
@@ -143,27 +129,7 @@ control-plane/
 
 This folder contains the **actual Java source code** for the Control Plane.
 
-Our base Java package is:
-
-```text
-io.zeroyaml.controlplane
-```
-
-As the project grows, this package will be divided into modules such as:
-
-```text
-io.zeroyaml.controlplane
-|
-|-- api/
-|-- github/
-|-- pipeline/
-|-- scheduler/
-|-- execution/
-|-- runner/
-|-- security/
-|-- persistence/
-`-- config/
-```
+The base package is `io.zeroyaml.controlplane`. The `domain` package holds models and rules, `orchestration` and `scheduling` coordinate pipeline execution, and `execution` records Job state and output. GitHub ingress lives in `github`, and Runner communication is handled by `runner`, `registration`, and `grpc`.
 
 Do not create random classes directly in the root package when a clear module exists.
 
@@ -205,39 +171,19 @@ This file should remain small. Business logic should not be placed here.
 src/main/resources/
 |
 |-- application.properties
-|-- static/
-`-- templates/
+`-- db/
+    `-- migration/
 ```
 
-This directory contains resources and application configuration that are not Java source files.
+This directory holds application configuration and the Flyway migrations that create and update the Control Plane schema.
 
 ### `application.properties`
 
 Spring Boot configuration lives here.
 
-Examples of things that may eventually be configured here:
-
-- application name;
-- HTTP port;
-- database connection;
-- Kafka;
-- Redis;
-- logging;
-- feature configuration.
+The file defines application defaults for the database connection, webhook handling, Runner integration, pipeline execution, and lifecycle events.
 
 Secrets should **not** be hard-coded here. Sensitive values should come from environment variables or a secret-management system.
-
-### `static/`
-
-Spring can serve static files from this directory.
-
-ZeroYAML's Control Plane is primarily an API, so this folder may remain unused.
-
-### `templates/`
-
-Spring can render server-side HTML templates from this directory.
-
-ZeroYAML currently does not depend on server-side HTML rendering, so this folder may also remain unused.
 
 ---
 
@@ -252,28 +198,14 @@ control-plane/
 
 All automated Java tests belong here.
 
-The generated project currently contains:
-
-```text
-ControlPlaneApplicationTests.java
-```
-
-Its first responsibility is simply verifying that the Spring application context can start.
-
-As ZeroYAML grows, tests should cover components such as:
-
-```text
-PipelineServiceTest
-WebhookServiceTest
-SchedulerTest
-RunnerRegistryTest
-ExecutionServiceTest
-```
+`ControlPlaneApplicationTests` verifies application startup. Package tests cover webhook handling, Runner registration and selection, plan validation, scheduling, and execution state. PostgreSQL and Kafka integration tests use Testcontainers.
 
 Run Java tests with:
 
 ```powershell
-.\control-plane\mvnw.cmd test
+Push-Location control-plane
+.\mvnw.cmd --batch-mode verify
+Pop-Location
 ```
 
 The first-pipeline end-to-end test also needs Go, Git, a running Docker daemon,
@@ -314,13 +246,15 @@ The wrapper lets contributors use the Maven configuration expected by the projec
 Windows:
 
 ```powershell
-.\control-plane\mvnw.cmd test
+Push-Location control-plane
+.\mvnw.cmd --batch-mode verify
+Pop-Location
 ```
 
 Linux/macOS:
 
 ```bash
-./control-plane/mvnw test
+(cd control-plane && bash mvnw --batch-mode verify)
 ```
 
 ---
@@ -389,15 +323,7 @@ Technology:
 - Docker
 - gRPC
 
-The Runner will eventually:
-
-1. register itself with the Control Plane;
-2. receive execution requests;
-3. prepare an isolated execution environment;
-4. start Docker containers;
-5. execute build/test/deployment commands;
-6. stream logs and execution state;
-7. return the final result to the Control Plane.
+The Runner registers with the Control Plane, sends heartbeats, and accepts execution requests. Each accepted Job runs in an isolated Docker workspace. The Runner reports execution state and can stream Job output when log delivery is enabled.
 
 Example:
 
@@ -419,7 +345,7 @@ Execution result
 
 The Runner should focus on **safe, reliable execution**. Business decisions about which pipeline should run belong in the Control Plane.
 
-The Go project will later contain its own `go.mod`, entry point, internal packages, executor code, and gRPC implementation.
+`go.mod` defines the Go module. The entry point is in `cmd/runner`, implementation packages are in `internal`, and generated gRPC bindings are in `gen`.
 
 ---
 
@@ -429,30 +355,7 @@ The Go project will later contain its own `go.mod`, entry point, internal packag
 infra/
 ```
 
-Infrastructure configuration belongs here.
-
-This directory will contain the services required to run ZeroYAML locally and eventually deployment-related infrastructure.
-
-Expected local services include:
-
-- PostgreSQL;
-- Redis;
-- Kafka.
-
-A future structure may look like:
-
-```text
-infra/
-|
-|-- compose.yaml
-|-- postgres/
-|-- kafka/
-`-- monitoring/
-```
-
-The intention is that developers should not manually install every infrastructure service.
-
-Eventually a command such as:
+`infra/compose.yaml` defines PostgreSQL, Redis, and Kafka for local development. Start these services from the repository root:
 
 ```powershell
 docker compose -f .\infra\compose.yaml up -d
@@ -765,9 +668,8 @@ redeliver it. Step order, dispatch outcomes, and limits are documented in
 The Control Plane stores connected repository metadata in PostgreSQL. Flyway
 applies the migrations in `control-plane/src/main/resources/db/migration` at
 startup, so the schema is always created or upgraded before the service
-accepts traffic. Back up the V3 database before upgrading to V4 so a rollback
-can restore the schema, data, and Flyway history together. See
-[V4 rollback](./docs/architecture/job-persistence.md#roll-back-v4).
+accepts traffic. Back up the database and its Flyway history before upgrading.
+See [Job persistence](./docs/architecture/job-persistence.md) for the V4–V6 migration and rollback procedures.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -1057,14 +959,16 @@ docker compose version
 Run Control Plane tests:
 
 ```powershell
-.\control-plane\mvnw.cmd test
+Push-Location control-plane
+.\mvnw.cmd --batch-mode verify
+Pop-Location
 ```
 
 The database tests and the application context test start a disposable
 `postgres:16-alpine` container through Testcontainers, so Docker must be
 running. They never use the `infra/compose.yaml` database.
 
-When the Runner is initialized:
+Run Runner tests:
 
 ```powershell
 Push-Location runner
@@ -1072,13 +976,7 @@ go test ./...
 Pop-Location
 ```
 
-To generate the Control Plane gRPC client and verify its Ping integration path, run:
-
-```powershell
-.\control-plane\mvnw.cmd test
-```
-
-The focused Ping test uses an in-process Runner and does not require a separately running Runner process.
+The Maven build generates the Control Plane gRPC client. Its focused Ping test uses an in-process Runner.
 
 Then bring the platform up and run one signed push through an executed
 pipeline by following the
@@ -1139,19 +1037,7 @@ chore: configure local kafka service
 
 # 14. Current Project Phase
 
-ZeroYAML is currently in **Phase 1 — Foundation**.
-
-The immediate goal is to establish:
-
-- repository structure;
-- Java Control Plane;
-- Go Runner;
-- local infrastructure;
-- architecture documentation;
-- communication contracts;
-- reliable development workflow.
-
-Do not prematurely build advanced pipeline features before the foundation and service boundaries are stable.
+Check the [project progress log](./docs/project-progress.md) for the active phase and the [engineering board](https://github.com/users/MohamedMBG/projects/8) for issue status. Choose work from the active phase after confirming prerequisites and acceptance criteria.
 
 ---
 
