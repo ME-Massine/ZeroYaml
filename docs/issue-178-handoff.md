@@ -1,88 +1,53 @@
-# Issue #178 local handoff
+# PR #299 review handoff
 
-The branch `feat/issue-178-job-artifacts` starts from upstream `main` at
-`a3657e0`. Nothing was staged, committed, pushed, or published by this task.
-Issue #178 remains open pending human review and merge.
+The six requested fixes are implemented locally. Upstream main (#175 through
+#296) has been merged with --no-commit. Its automatic merge changes are in the
+index. The progress conflict content is resolved, but Git still requires the
+human staging step below to mark resolution. No commit, push, PR comment, or
+review-thread update was performed.
 
-Changes span the additive protobuf artifact contract and generated Go bindings,
-Runner archive collection before cleanup, the existing mTLS output listener,
-PostgreSQL migration V7, filesystem quota/retention storage, authenticated HTTP
-downloads, tests, and onboarding/architecture/progress documentation. No code
-from the separate run-summary or structured-log pull requests is included.
+V8 replaces the unpublished artifact V7; do not rename a migration already
+applied in a deployed environment. Restore a pre-artifact database backup for
+local environments that applied the old unmerged V7 before testing this branch.
+Artifact downloads require a shared filesystem with reliable advisory locks.
+Incomplete uploads expire after five minutes of inactivity. Artifact handler
+admission is bounded to one worker. Filled 64 KiB chunks have a two-minute
+collection deadline, still capped by the Job deadline.
 
-Defaults chosen: fixed workspace artifacts/ directory, one opaque tar archive
-per Job, seven days from first chunk, 100 MiB per Job, 1 GiB aggregate, 1024 bundles.
-See [Job artifacts](architecture/job-artifacts.md) for setup, contracts, retention,
-compatibility, rollback planning, and limitations. Capture is opt-in.
-
-Local checks: Control Plane verification reported 661 tests (zero failures or
-errors; three opt-in skips). Runner tests, vet, and the real-Docker artifact
-capture test passed. The working-tree Maven attempt failed on generated class
-files disappearing during editor builds; isolated source verification avoids
-that interference. Required remote checks have not run for this branch.
-
-The PowerShell commands below are for human execution only. The existing origin
-remote is the ME-Massine fork; the pull request targets MohamedMBG/ZeroYaml main.
-Review all files, including untracked additions, before staging. Required remote
-checks and two approvals remain pending. Use a human squash merge after resolving
-all review threads.
+Review all automatic upstream merge changes and the local review fixes before
+committing. These commands update existing PR #299; no new PR is needed.
 
 ```powershell
-$issueFiles = @(
-    'DEVELOPER_GUIDE.md',
-    'README.md',
-    'control-plane/src/main/java/io/zeroyaml/controlplane/execution/GrpcJobArtifactService.java',
-    'control-plane/src/main/java/io/zeroyaml/controlplane/execution/JobArtifactReadController.java',
-    'control-plane/src/main/java/io/zeroyaml/controlplane/execution/JobArtifactStore.java',
-    'control-plane/src/main/java/io/zeroyaml/controlplane/execution/JobLogGrpcServer.java',
-    'control-plane/src/main/resources/db/migration/V7__create_job_artifact.sql',
-    'control-plane/src/test/java/io/zeroyaml/controlplane/execution/JobArtifactIntegrationTest.java',
-    'control-plane/src/test/java/io/zeroyaml/controlplane/execution/JobLogTlsTest.java',
-    'docs/architecture/job-artifacts.md',
-    'docs/issue-178-handoff.md',
-    'docs/project-progress.md',
-    'proto/runner/v1/artifact.proto',
-    'runner/cmd/runner/main.go',
-    'runner/gen/runner/v1/artifact.pb.go',
-    'runner/gen/runner/v1/artifact_grpc.pb.go',
-    'runner/internal/joblogs/artifacts.go',
-    'runner/internal/sandbox/artifacts.go',
-    'runner/internal/sandbox/artifacts_test.go',
-    'runner/internal/sandbox/sandbox.go'
+$reviewFiles = @(
+    'control-plane/src/main/java/io/zeroyaml/controlplane/execution/GrpcJobArtifactService.java'
+    'control-plane/src/main/java/io/zeroyaml/controlplane/execution/JobArtifactStore.java'
+    'control-plane/src/main/resources/db/migration/V7__create_job_artifact.sql'
+    'control-plane/src/main/resources/db/migration/V8__create_job_artifact.sql'
+    'control-plane/src/test/java/io/zeroyaml/controlplane/execution/JobArtifactAdmissionTest.java'
+    'control-plane/src/test/java/io/zeroyaml/controlplane/execution/JobArtifactIntegrationTest.java'
+    'runner/internal/sandbox/artifacts.go'
+    'runner/internal/sandbox/artifacts_test.go'
+    'docs/project-progress.md'
+    'docs/architecture/job-artifacts.md'
+    'docs/issue-178-handoff.md'
 )
 git status --short
 git diff --check
-git diff -- $issueFiles
-# Review new files listed by git status too; unstaged git diff omits them.
-git add -- $issueFiles
-git diff --cached --check
 git diff --cached --stat
-git commit -m "feat(artifacts): retain and download job bundles"
-git push -u origin feat/issue-178-job-artifacts
-
-$prBody = [string]::Join([Environment]::NewLine, @(
-    '## Summary',
-    '',
-    'Capture artifacts/ after normal Job exit with bounded mTLS uploads, durable filesystem bundles, PostgreSQL metadata, quotas, expiry, and authenticated HTTPS downloads.',
-    '',
-    '## Issue tracking',
-    '',
-    'Closes #178. This change belongs to active Phase 4.',
-    '',
-    '## Project progress',
-    '',
-    'Updated docs/project-progress.md with local, unmerged implementation status.',
-    '',
-    '## Validation',
-    '',
-    '- Control Plane mvnw.cmd --batch-mode verify: passed in an isolated source copy after working-tree editor/generated-class interference.',
-    '- Runner go test ./... and go vet ./...: passed.',
-    '- ZEROYAML_RUNNER_DOCKER_TESTS=1 go test -count=1 -run TestDockerExecutionCapturesArtifactBeforeCleanup ./internal/sandbox/: passed.',
-    '- git diff --check: passed.',
-    '',
-    '## Risks and follow-up',
-    '',
-    'Private persistent storage must be shared across replicas and backed up with PostgreSQL. Reads use the shared log token. Archives are opaque and unredacted. Capture is opt-in and limited to 100 MiB and 30 seconds within the execution deadline. Interrupted Jobs skip collection. Obtain two approvals, required remote checks, and human squash merge.'
-))
-gh pr create --repo MohamedMBG/ZeroYaml --base main --head ME-Massine:feat/issue-178-job-artifacts --title "feat(artifacts): retain and download job bundles" --body $prBody
+git diff -- $reviewFiles
+git add -- $reviewFiles
+git diff --cached --check
+git diff --cached
+git commit -m "fix(artifacts): address PR 299 review and merge main"
+git push origin feat/issue-178-job-artifacts
 ```
+
+Required remote checks, two approvals, review-thread resolution, and human squash
+merge remain pending. No changes were pushed and no PR was created or updated.
+
+Review validation: isolated Control Plane `mvnw.cmd --batch-mode verify` passed
+with 667 tests, zero failures/errors, and 3 opt-in skips. Runner `go test ./...`,
+`go vet ./...`, and the opt-in real-Docker artifact capture test passed.
+The initial database/Docker checks failed while Docker Desktop was stopped;
+Docker Desktop was started and those checks passed on rerun. `git diff --check`
+passed. No publishing actions were performed.

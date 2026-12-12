@@ -30,6 +30,9 @@ func TestArtifactWriterPreservesBinaryChunksAndBounds(t *testing.T) {
 	w := &artifactWriter{ctx: context.Background(), sink: sink, job: "job"}
 	data := bytes.Repeat([]byte{0, 255, 1}, 3000)
 	n, err := w.Write(data)
+	if err == nil {
+		err = w.flush()
+	}
 	if err != nil || n != len(data) || w.offset != int64(n) {
 		t.Fatalf("write: %d %v", n, err)
 	}
@@ -42,7 +45,12 @@ func TestArtifactWriterPreservesBinaryChunksAndBounds(t *testing.T) {
 	}
 	sink.fail = true
 	w.offset = 0
-	if _, err = w.Write([]byte{1}); err == nil || w.offset != 0 {
+	w.pending = nil
+	_, err = w.Write([]byte{1})
+	if err == nil {
+		err = w.flush()
+	}
+	if err == nil || w.offset != 0 {
 		t.Fatal("failed upload advanced")
 	}
 }
@@ -84,5 +92,23 @@ func TestDockerExecutionCapturesArtifactBeforeCleanup(t *testing.T) {
 			t.Fatal("artifact missing from archive")
 		}
 		assertNoDockerResourcesRemain(t, result.ExecutionID)
+	}
+}
+
+func TestArtifactWriterBatchesSmallWrites(t *testing.T) {
+	sink := &artifactSinkStub{}
+	w := &artifactWriter{ctx: context.Background(), sink: sink, job: "job"}
+	for i := 0; i < 100; i++ {
+		if _, err := w.Write(make([]byte, 32768)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sink.chunks) != 50 {
+		t.Fatalf("got %d RPCs, want 50", len(sink.chunks))
+	}
+	for _, chunk := range sink.chunks {
+		if len(chunk) != 65536 {
+			t.Fatal("partial chunk sent before EOF")
+		}
 	}
 }

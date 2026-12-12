@@ -114,6 +114,32 @@ class JobArtifactIntegrationTest {
         assertEquals(Status.Code.RESOURCE_EXHAUSTED,assertThrows(StatusRuntimeException.class,()->store.put(other,"runner","instance",4,new byte[]{1},false)).getStatus().getCode());
     }
 
+    @Test void abandonedUploadsExpireWithoutWaitingForPublishedRetention() throws Exception {
+        store.put(job,"runner","instance",0,new byte[]{1},false);
+        jdbc.sql("UPDATE job_artifact SET last_activity_at=CURRENT_TIMESTAMP-INTERVAL '6 minutes' WHERE job_id=:id").param("id",job).update();
+        store.reap();
+        assertEquals(0L,jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id").param("id",job).query(Long.class).single());
+        assertFalse(java.nio.file.Files.exists(directory.resolve(job+".tar")));
+    }
+
+    @Test void expiredArchivesStayChargedUntilAllReplicaReadersClose() throws Exception {
+        store.put(job,"runner","instance",0,new byte[8],false);
+        store.put(job,"runner","instance",8,new byte[0],true);
+        var otherReplica=new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+        var first=store.open(run,job);
+        var second=store.open(run,job);
+        try {
+            jdbc.sql("UPDATE job_artifact SET expires_at=CURRENT_TIMESTAMP-INTERVAL '1 second' WHERE job_id=:id").param("id",job).update();
+            otherReplica.reap();
+            assertEquals(8,java.nio.file.Files.size(directory.resolve(job+".tar")));
+            first.close();
+            otherReplica.reap();
+            assertTrue(java.nio.file.Files.exists(directory.resolve(job+".tar")));
+        } finally { first.close(); second.close(); }
+        otherReplica.reap();
+        assertFalse(java.nio.file.Files.exists(directory.resolve(job+".tar")));
+    }
+
     @Test void expiresPublishedAndIncompleteBundlesWithoutDownloadsExtendingRetention() throws Exception {
         store.put(job,"runner","instance",0,new byte[]{1},false);
         jdbc.sql("UPDATE job_artifact SET expires_at=CURRENT_TIMESTAMP-INTERVAL '1 second' WHERE job_id=:id").param("id",job).update();

@@ -54,20 +54,24 @@ class PipelineRunController {
 	}
 
 	@GetMapping(PATH)
-	ResponseEntity<RunView> read(@PathVariable String id, HttpServletRequest request,
+	ResponseEntity<PipelineRunSummary> read(@PathVariable String id, HttpServletRequest request,
 			@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
-		var denied = denied(request, authorization);
+		ResponseEntity<PipelineRunSummary> denied = denied(request, authorization);
 		if (denied != null) {
 			return denied;
 		}
 		var parsed = parseId(id);
-		return parsed == null ? ResponseEntity.badRequest().build() : view(parsed, HttpStatus.OK);
+		if (parsed == null) {
+			return ResponseEntity.badRequest().build();
+		}
+		return lifecycle.summary(parsed).map(run -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(run))
+				.orElseGet(() -> ResponseEntity.notFound().build());
 	}
 
 	@PostMapping(PATH + "/cancel")
 	ResponseEntity<RunView> cancel(@PathVariable String id, HttpServletRequest request,
 			@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
-		var denied = denied(request, authorization);
+		ResponseEntity<RunView> denied = denied(request, authorization);
 		if (denied != null) {
 			return denied;
 		}
@@ -95,7 +99,7 @@ class PipelineRunController {
 				.orElseGet(() -> ResponseEntity.notFound().build());
 	}
 
-	private ResponseEntity<RunView> denied(HttpServletRequest request, String authorization) {
+	private <T> ResponseEntity<T> denied(HttpServletRequest request, String authorization) {
 		if (tokenDigest == null) {
 			return ResponseEntity.notFound().build();
 		}

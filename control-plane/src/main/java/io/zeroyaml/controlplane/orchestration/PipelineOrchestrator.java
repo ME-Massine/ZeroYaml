@@ -25,6 +25,7 @@ import io.zeroyaml.controlplane.domain.event.RepositoryPushEvent;
 import io.zeroyaml.controlplane.domain.job.JobId;
 import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineTrigger;
 import io.zeroyaml.controlplane.domain.pipeline.inference.PipelineInference;
 import io.zeroyaml.controlplane.domain.pipeline.inference.PipelineInferrer;
 import io.zeroyaml.controlplane.domain.pipeline.inference.RepositorySnapshot;
@@ -197,7 +198,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 				var pipeline = inferred.pipeline();
 				final PipelineJobCreation creation;
 				try {
-					creation = jobCreation.createJobs(pipeline);
+					creation = jobCreation.createJobs(pipeline, PipelineTrigger.GITHUB_PUSH);
 				}
 				catch (InvalidExecutionPlanException ex) {
 					log.warn("Rejected execution plan for push delivery {} of {} at {}: {}",

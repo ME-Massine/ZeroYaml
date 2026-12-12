@@ -44,7 +44,7 @@ Control Plane stores opaque bytes under a server-derived UUID filename and never
 extracts or executes entries. Consumers must inspect archives before extraction,
 including any links or filenames produced by an untrusted Job.
 
-Collection is bounded by 30 seconds and the remaining execution deadline. It is
+Collection is bounded by two minutes and the remaining execution deadline. It is
 skipped after timeout, cancellation, checkout failure, or Runner shutdown. Missing
 directories, oversize output, or delivery failures produce a safe warning and
 preserve the original command outcome. Cleanup always follows collection. No
@@ -58,7 +58,7 @@ return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Old servers retu
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 
-V7 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
+V8 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
 Only committed, complete bundles can be read. Uncommitted appended tails and
 orphaned first chunks are reclaimed during recovery. Collection and publication
 happen before terminal status reporting. Expiry never extends on reads or writes.
@@ -69,8 +69,8 @@ Expiry is checked on admission/download and every minute. A download already
 opened may finish after expiry. On filesystems that prohibit deleting open files,
 reclamation is retried by subsequent cleanup cycles; capacity remains reserved
 until deletion succeeds. Metadata and files survive service restart. Filesystem
-loss cannot be repaired from metadata. Rollback of V7 requires disabling capture,
-backing up bundles and database together, and restoring a pre-V7 database backup;
+loss cannot be repaired from metadata. Rollback of V8 requires disabling capture,
+backing up bundles and database together, and restoring a pre-V8 database backup;
 do not edit Flyway history in place.
 
 ## Download
@@ -103,3 +103,5 @@ go test -count=1 -run TestDockerExecutionCapturesArtifactBeforeCleanup ./interna
 Remove-Item Env:ZEROYAML_RUNNER_DOCKER_TESTS
 Pop-Location
 ```
+
+PR #299 review: staged uploads expire after five minutes of inactivity. Active downloads hold shared filesystem locks; expiry retains their files and quota until the last stream closes, including across replicas. The shared volume must support advisory file locks. One artifact handler at a time reserves seven listener workers for logs. Chunks are filled to 64 KiB before each RPC, with only the final chunk shorter.

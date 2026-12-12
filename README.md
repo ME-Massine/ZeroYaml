@@ -167,9 +167,9 @@ See [Runner job logs](docs/architecture/runner-job-logs.md) for configuration, l
 ## Pipeline runs
 
 The Control Plane records terminal outcomes and uses bounded dispatch retries.
-An operator can inspect or cancel a run over HTTPS after configuring credentials.
+An operator can read a versioned summary with the commit, trigger, duration and Job outcomes, or cancel a run over HTTPS after configuring credentials.
 See [Pipeline orchestration](./docs/architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries)
-for API setup, deadlines, retry limits, and failure codes.
+for API setup, deadlines, retry limits, and failure codes. The [run summary contract](./docs/architecture/pipeline-orchestration.md#run-summary-api-v1) describes the response clients can consume.
 
 ## Repository layout
 

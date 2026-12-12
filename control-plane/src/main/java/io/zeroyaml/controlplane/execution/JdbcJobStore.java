@@ -30,6 +30,7 @@ import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.job.RunnerAssignment;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineJob;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineTrigger;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -69,12 +70,16 @@ class JdbcJobStore implements JobStore {
 	}
 
 	@Override
-	public void recordPlan(List<PipelineJob> plan, Consumer<PipelineJob> accepted) {
+	public void recordPlan(List<PipelineJob> plan, PipelineTrigger trigger, Consumer<PipelineJob> accepted) {
 		var created = transactions.execute(transaction -> {
 			var recorded = new ArrayList<PipelineJob>();
 			// The first step locks the run row through commit. A scanner cannot
 			// observe a partial plan or close the run during creation.
-			JobStore.super.recordPlan(plan, recorded::add);
+			for (var step : plan) {
+				if (recordPipelineJob(step, trigger) == step.job()) {
+					recorded.add(step);
+				}
+			}
 			return recorded;
 		});
 		Objects.requireNonNull(created).forEach(accepted);
@@ -82,20 +87,25 @@ class JdbcJobStore implements JobStore {
 
 	@Override
 	public Job recordIfAbsent(PipelineJob pipelineJob) {
+		return recordPipelineJob(pipelineJob, PipelineTrigger.UNKNOWN);
+	}
+
+	private Job recordPipelineJob(PipelineJob pipelineJob, PipelineTrigger trigger) {
 		Objects.requireNonNull(pipelineJob, "pipelineJob must not be null");
 		var job = pipelineJob.job();
 		return Objects.requireNonNull(transactions.execute(transaction -> {
 			var source = job.repository();
 			validateLocation(source.location());
 			jdbc.sql("""
-						INSERT INTO pipeline_run (pipeline_id, repository_location, revision, created_at)
-						VALUES (:pipelineId, :location, :revision, :createdAt)
+						INSERT INTO pipeline_run (pipeline_id, repository_location, revision, created_at, trigger_type)
+						VALUES (:pipelineId, :location, :revision, :createdAt, :trigger)
 						ON CONFLICT ON CONSTRAINT pipeline_run_source_key DO NOTHING
 						""")
 					.param("pipelineId", pipelineJob.pipelineId().value())
 					.param("location", source.location().toString())
 					.param("revision", source.revision())
 					.param("createdAt", toColumn(job.createdAt()))
+					.param("trigger", trigger.name())
 					.update();
 			var run = jdbc.sql("""
 						SELECT id, completed_at IS NOT NULL OR stop_reason IS NOT NULL AS closed FROM pipeline_run

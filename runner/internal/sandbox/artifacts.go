@@ -24,32 +24,48 @@ func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink) *Sandb
 		if err := command.Run(); err != nil {
 			return errors.New("artifact copy or delivery failed")
 		}
+		if err := writer.flush(); err != nil {
+			return err
+		}
 		return sink.UploadArtifact(ctx, job, writer.offset, nil, true)
 	}
 	return s
 }
 
 type artifactWriter struct {
-	ctx    context.Context
-	sink   joblogs.ArtifactSink
-	job    string
-	offset int64
+	ctx     context.Context
+	sink    joblogs.ArtifactSink
+	job     string
+	offset  int64
+	pending []byte
 }
 
+func (w *artifactWriter) flush() error {
+	if len(w.pending) == 0 {
+		return nil
+	}
+	if err := w.sink.UploadArtifact(w.ctx, w.job, w.offset, w.pending, false); err != nil {
+		return err
+	}
+	w.offset += int64(len(w.pending))
+	w.pending = w.pending[:0]
+	return nil
+}
 func (w *artifactWriter) Write(data []byte) (int, error) {
 	written := 0
 	for len(data) > 0 {
-		n := min(len(data), 65536)
-		// A local hard bound also protects older or misconfigured receivers.
-		if w.offset > (100<<20)-int64(n) {
+		n := min(len(data), 65536-len(w.pending))
+		if w.offset+int64(len(w.pending))+int64(n) > 100<<20 {
 			return written, errors.New("artifact size limit exceeded")
 		}
-		if err := w.sink.UploadArtifact(w.ctx, w.job, w.offset, data[:n], false); err != nil {
-			return written, err
-		}
-		w.offset += int64(n)
+		w.pending = append(w.pending, data[:n]...)
 		written += n
 		data = data[n:]
+		if len(w.pending) == 65536 {
+			if err := w.flush(); err != nil {
+				return written, err
+			}
+		}
 	}
 	return written, nil
 }
@@ -62,7 +78,7 @@ func (s *Sandbox) collectArtifacts(ctx context.Context, container, job string) {
 	if ctx.Err() != nil {
 		return
 	}
-	captureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	captureCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := s.artifactCopy(captureCtx, container, job); err != nil {
 		s.logger.WarnContext(ctx, "job artifact unavailable", slog.String("job_id", job))

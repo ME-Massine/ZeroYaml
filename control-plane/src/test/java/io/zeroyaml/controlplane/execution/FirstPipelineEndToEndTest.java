@@ -45,6 +45,7 @@ import org.springframework.boot.web.server.servlet.context.ServletWebServerAppli
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Exercises the signed push through a real Runner, Docker, logs, and PostgreSQL. */
 @EnabledIfEnvironmentVariable(named = "ZEROYAML_E2E_TESTS", matches = "1")
@@ -183,7 +184,14 @@ class FirstPipelineEndToEndTest {
 					}
 					var read = HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofSeconds(10))
 							.header("Authorization", "Bearer " + OPERATOR_TOKEN).build();
-					assertTrue(http.send(read, HttpResponse.BodyHandlers.ofString()).body().contains("CANCELLED"));
+					var response = http.send(read, HttpResponse.BodyHandlers.ofString());
+					assertEquals(200, response.statusCode());
+					var summary = context.getBean(JsonMapper.class).readTree(response.body());
+					assertEquals("CANCELLED", summary.get("status").asText());
+					assertEquals("USER_CANCELLED", summary.get("failureCode").asText());
+					assertEquals(revision, summary.get("commit").asText());
+					assertEquals("GITHUB_PUSH", summary.get("trigger").asText());
+					assertEquals(2, summary.get("jobs").size());
 				}
 			}
 		} finally { api.stop(0); }

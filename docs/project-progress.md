@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-11 (local issue #178 implementation)
+Last updated: 2026-12-12 (local PR #299 review fixes)
 
 Current phase: 4
 
@@ -202,7 +202,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 - Issue #178: local implementation on `feat/issue-178-job-artifacts` adds opt-in
   Runner collection from `artifacts/`, bounded mTLS chunk uploads, persistent
-  filesystem bundles with PostgreSQL metadata (V7), retention and size quotas,
+  filesystem bundles with PostgreSQL metadata (V8), retention and size quotas,
   and authenticated HTTPS downloads scoped to a run and Job. This work is not
   merged or released, and #178 remains open pending review and human merge.
   See [Job artifacts](architecture/job-artifacts.md).
@@ -212,8 +212,9 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   regression passed. The working-tree Maven attempt hit the previously documented
   editor/generated-class interference. Required remote checks and two approvals
   remain pending.
-- Other Phase 4 work remains tracked separately. Issues #175 and #176 have
-  separate open pull requests and are outside this branch.
+- Other Phase 4 work remains tracked separately. Issue #176 has
+  an open pull request and are outside this branch.
+- Issue #175 is merged through PR #296. The v1 run summary includes trigger, commit, duration, and ordered Job outcomes; V7 records the trigger.
 
 ## Roadmap
 
@@ -272,3 +273,12 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 ## Update policy
 
 Every pull request must update this file so that the current state, completed work, in-progress work, next steps, and risks remain visible.
+
+PR #299 review fixes: V8 avoids the merged V7; one artifact handler preserves seven log workers; incomplete uploads expire after five minutes of inactivity; shared file locks keep active downloads charged; 64 KiB batching uses a two-minute transfer bound. Local review fixes remain unmerged.
+
+Review validation: isolated Control Plane `mvnw.cmd --batch-mode verify` passed
+with 667 tests, zero failures/errors, and 3 opt-in skips. Runner `go test ./...`,
+`go vet ./...`, and the opt-in real-Docker artifact capture test passed.
+The initial database/Docker checks failed while Docker Desktop was stopped;
+Docker Desktop was started and those checks passed on rerun. `git diff --check`
+passed. No publishing actions were performed.

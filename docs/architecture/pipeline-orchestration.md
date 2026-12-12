@@ -263,8 +263,8 @@ HTTPS. Grant the operator token only to callers authorized to inspect and stop
 all runs. Obtain the numeric run ID from the Control Plane's run log or the
 `pipeline_run.id` column.
 
-- `GET /api/v1/pipeline-runs/{id}` returns status, stop reason, and final failure
-  code. Send the token as an `Authorization: Bearer` header.
+- `GET /api/v1/pipeline-runs/{id}` returns the [v1 run summary](#run-summary-api-v1).
+  Send the token as an `Authorization: Bearer` header.
 - `POST /api/v1/pipeline-runs/{id}/cancel` persists an idempotent stop request.
   It returns `202` while stopping and `200` for an already terminal run.
   Poll the read endpoint for the terminal outcome.
@@ -278,6 +278,30 @@ their recorded state. Explicit cancellation ends the run as `CANCELLED` with
 otherwise a failed step or exhausted dispatch produces a failed run with the
 recorded reason. Cancellation observed by the Runner is retained as the
 existing `CANCELLED` execution failure reason when it sends a terminal report.
+
+## Run summary API v1
+
+`GET /api/v1/pipeline-runs/{id}` returns `200 OK` with a JSON summary and
+`Cache-Control: no-store`. The run and its Jobs are read together from
+PostgreSQL, so a restart preserves the recorded outcome and final duration.
+
+| Field | Value |
+| --- | --- |
+| `id` | Numeric run ID. |
+| `status` | `PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`, or `CANCELLED`. |
+| `stopReason` | `USER_CANCELLED`, `RUN_TIMEOUT`, or `null`. An active run can have a stop reason while its Jobs settle. |
+| `failureCode` | Final run failure or cancellation code, or `null` while active or after success. |
+| `commit` | Recorded revision. A GitHub push uses its commit SHA. |
+| `trigger` | `GITHUB_PUSH` for a run created from a verified GitHub push. Runs without recorded trigger metadata, including those created before migration V7, report `UNKNOWN`. Redelivery preserves the original value. |
+| `durationMs` | Whole milliseconds from run creation through the time of the read for active runs, or through persisted completion for terminal runs. This includes queueing and cleanup. Clock skew is clamped to zero. |
+| `jobs` | Job outcomes sorted by step position and then by Job ID. Each entry has `id` (UUID), `stepName`, `position` (one-based), `status`, `failureCode`, and `exitCode`. The code is the recorded execution or dispatch failure code when available. The code and exit code are `null` when unavailable. |
+
+Use the operator credentials and HTTPS setup described above. The read returns
+`404` for an unknown run or when the API is disabled, `403` for plaintext access
+when enabled, `401` for missing or invalid credentials, and `400` for an
+authenticated request with a malformed numeric ID. Job responses expose status
+and outcome codes. Repository locations, commands, and raw failure messages stay
+in the Control Plane.
 
 ## Limits
 

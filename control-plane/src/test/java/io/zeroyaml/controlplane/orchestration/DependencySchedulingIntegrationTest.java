@@ -2,6 +2,7 @@ package io.zeroyaml.controlplane.orchestration;
 
 import static io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RUNNER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
@@ -37,6 +38,7 @@ import io.zeroyaml.controlplane.domain.pipeline.Pipeline;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStatus;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineTrigger;
 import io.zeroyaml.controlplane.runner.JobDispatchResult;
 import io.zeroyaml.controlplane.runner.JobRejectionReason;
 import io.zeroyaml.controlplane.runner.RunnerClientException;
@@ -51,6 +53,7 @@ import io.zeroyaml.controlplane.execution.JobStore;
 import io.zeroyaml.controlplane.execution.PipelineJobReference;
 import io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.FixedRunnerSelector;
 import io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RecordingRunnerClient;
+import io.zeroyaml.controlplane.orchestration.PipelineRunSummary.JobOutcome;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -121,6 +124,43 @@ class DependencySchedulingIntegrationTest {
 		succeed(steps.get(3));
 		assertEquals(List.of(JobStatus.SUCCEEDED, JobStatus.SUCCEEDED, JobStatus.SUCCEEDED, JobStatus.SUCCEEDED),
 				steps.stream().map(this::status).toList());
+		var summary = lifecycle.summary(runId()).orElseThrow();
+		assertEquals(PipelineStatus.SUCCEEDED, summary.status());
+		assertNull(summary.failureCode());
+	}
+
+	@Test
+	void summaryReadsTheRecordedTriggerAndJobOutcomesAfterRestart() {
+		var pipeline = new Pipeline(PIPELINE, SOURCE,
+				List.of(step("setup"), step("build", "setup"), step("test", "build")));
+		var creation = ExecutionTestSupport.jobCreation(jobs, clock);
+		var references = creation.createJobs(pipeline, PipelineTrigger.GITHUB_PUSH).jobs();
+		var run = runId();
+		assertEquals(0, creation.createJobs(pipeline).createdCount());
+		currentTime = NOW.plusMillis(500);
+		var pending = lifecycle.summary(run).orElseThrow();
+		assertEquals(PipelineStatus.PENDING, pending.status());
+		assertEquals(500, pending.durationMs());
+		assertEquals(List.of(JobStatus.CREATED, JobStatus.CREATED, JobStatus.CREATED),
+				pending.jobs().stream().map(JobOutcome::status).toList());
+
+		progression.advance(PIPELINE, SOURCE);
+		currentTime = NOW.plusSeconds(2);
+		succeed(references.get(0).jobId());
+		currentTime = NOW.plusMillis(4500);
+		assertEquals(JobStatusReportDecision.APPLIED, recorder.record(JobStatusReport.failed(references.get(1).jobId(),
+				RUNNER, NOW.plusSeconds(3), currentTime, 1, JobExecutionFailureReason.NON_ZERO_EXIT,
+				"job command exited with status 1")).decision());
+
+		restartControlPlane();
+		currentTime = NOW.plusSeconds(60);
+		assertEquals(new PipelineRunSummary(run, PipelineStatus.FAILED, null, "NON_ZERO_EXIT", SOURCE.revision(),
+				PipelineTrigger.GITHUB_PUSH, 4500, List.of(
+						new JobOutcome(references.get(0).jobId().value(), "setup", 1, JobStatus.SUCCEEDED, null, 0),
+						new JobOutcome(references.get(1).jobId().value(), "build", 2, JobStatus.FAILED, "NON_ZERO_EXIT", 1),
+						new JobOutcome(references.get(2).jobId().value(), "test", 3, JobStatus.SKIPPED, null, null))),
+				lifecycle.summary(run).orElseThrow());
+		assertTrue(lifecycle.summary(run + 1).isEmpty());
 	}
 
 	@Test
@@ -295,6 +335,7 @@ class DependencySchedulingIntegrationTest {
 		assertEquals(JobStatus.CANCELLED, status(steps.getFirst()));
 		assertEquals(JobStatus.SKIPPED, status(steps.getLast()));
 		assertEquals("EXECUTION_UNCONFIRMED", runs.find(runId()).orElseThrow().failureCode());
+		assertEquals("EXECUTION_UNCONFIRMED", lifecycle.summary(runId()).orElseThrow().jobs().getFirst().failureCode());
 	}
 
 	@Test

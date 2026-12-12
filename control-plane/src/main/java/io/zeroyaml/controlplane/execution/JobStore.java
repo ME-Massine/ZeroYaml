@@ -13,6 +13,7 @@ import io.zeroyaml.controlplane.domain.job.JobStatus;
 import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineJob;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineTrigger;
 
 /**
  * The Control Plane's record of the Jobs it owns.
@@ -49,7 +50,7 @@ public interface JobStore {
 	Job recordIfAbsent(PipelineJob pipelineJob);
 
 	/** Records a plan. The callback receives each newly recorded Job after it is committed. */
-	default void recordPlan(List<PipelineJob> plan, Consumer<PipelineJob> accepted) {
+	default void recordPlan(List<PipelineJob> plan, PipelineTrigger trigger, Consumer<PipelineJob> accepted) {
 		for (var step : plan) {
 			if (recordIfAbsent(step) == step.job()) {
 				accepted.accept(step);

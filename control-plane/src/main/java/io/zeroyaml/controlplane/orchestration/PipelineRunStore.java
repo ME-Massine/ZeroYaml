@@ -4,9 +4,11 @@ import java.net.URI;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -17,9 +19,12 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import io.zeroyaml.controlplane.domain.job.JobId;
+import io.zeroyaml.controlplane.domain.job.JobStatus;
 import io.zeroyaml.controlplane.domain.job.RepositoryReference;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineId;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStatus;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineTrigger;
+import io.zeroyaml.controlplane.orchestration.PipelineRunSummary.JobOutcome;
 
 /** Persists run decisions and dispatch metadata alongside the existing Job rows. */
 @Repository
@@ -40,6 +45,40 @@ class PipelineRunStore {
 
 	Optional<Run> find(long id) {
 		return jdbc.sql(RUN_COLUMNS + "WHERE id = :id").param("id", id).query(this::toRun).optional();
+	}
+
+	/** Reads the run and its ordered Jobs from one database snapshot. */
+	Optional<PipelineRunSummary> summary(long id, Instant now) {
+		return jdbc.sql("""
+				SELECT r.status, r.stop_reason, r.failure_code, r.revision, r.trigger_type, r.created_at, r.completed_at,
+				       j.id AS job_id, j.step_name, j.step_position, j.status AS job_status, j.exit_code,
+				       COALESCE(j.failure_code, j.dispatch_failure_code) AS job_failure_code
+				FROM pipeline_run r LEFT JOIN job j ON j.pipeline_run_id = r.id
+				WHERE r.id = :id
+				ORDER BY j.step_position, j.id
+				""").param("id", id).query(row -> {
+			if (!row.next()) {
+				return Optional.empty();
+			}
+			var status = PipelineStatus.valueOf(row.getString("status"));
+			var stop = stopReason(row);
+			var failure = row.getString("failure_code");
+			var commit = row.getString("revision");
+			var trigger = PipelineTrigger.valueOf(row.getString("trigger_type"));
+			var completed = instant(row, "completed_at");
+			var duration = Duration.between(instant(row, "created_at"), completed == null ? now : completed);
+			var jobs = new ArrayList<JobOutcome>();
+			do {
+				var jobId = row.getObject("job_id", UUID.class);
+				if (jobId != null) {
+					jobs.add(new JobOutcome(jobId, row.getString("step_name"), row.getInt("step_position"),
+							JobStatus.valueOf(row.getString("job_status")), row.getString("job_failure_code"),
+							row.getObject("exit_code", Integer.class)));
+				}
+			} while (row.next());
+			return Optional.of(new PipelineRunSummary(id, status, stop, failure, commit, trigger,
+					Math.max(0, duration.toMillis()), List.copyOf(jobs)));
+		});
 	}
 
 	List<Run> openAfter(long after) {
@@ -108,11 +147,15 @@ class PipelineRunStore {
 	}
 
 	private Run toRun(ResultSet row, int number) throws SQLException {
-		var stop = row.getString("stop_reason");
 		return new Run(row.getLong("id"), new PipelineId(row.getObject("pipeline_id", UUID.class)),
 				new RepositoryReference(URI.create(row.getString("repository_location")), row.getString("revision")),
 				instant(row, "created_at"), PipelineStatus.valueOf(row.getString("status")),
-				stop == null ? null : StopReason.valueOf(stop), row.getString("failure_code"));
+				stopReason(row), row.getString("failure_code"));
+	}
+
+	private static StopReason stopReason(ResultSet row) throws SQLException {
+		var stop = row.getString("stop_reason");
+		return stop == null ? null : StopReason.valueOf(stop);
 	}
 
 	private static Instant instant(ResultSet row, String field) throws SQLException {

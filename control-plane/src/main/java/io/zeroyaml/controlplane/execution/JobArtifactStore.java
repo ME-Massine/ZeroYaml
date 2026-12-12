@@ -23,6 +23,7 @@ import io.grpc.Status;
 @Component
 @org.springframework.scheduling.annotation.EnableScheduling
 class JobArtifactStore {
+    private final java.util.Map<UUID, ReaderLease> readers = new java.util.HashMap<>();
     private final JdbcClient jdbc;
     private final TransactionTemplate transaction;
     private final Path root;
@@ -101,7 +102,7 @@ class JobArtifactStore {
                     file.getFD().sync();
                 }
             } catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact storage unavailable").asRuntimeException(); }
-            jdbc.sql("UPDATE job_artifact SET size_bytes=:size, complete=:complete WHERE job_id=:id")
+            jdbc.sql("UPDATE job_artifact SET size_bytes=:size, complete=:complete, last_activity_at=CURRENT_TIMESTAMP WHERE job_id=:id")
                     .param("size", offset + content.length).param("complete",complete).param("id",job).update();
         });
     }
@@ -114,7 +115,35 @@ class JobArtifactStore {
             var found = jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
                     .param("id",job).param("run",run).query(Long.class).single();
             if (found == 0) { return null; }
-            try { return Files.newInputStream(path(job), LinkOption.NOFOLLOW_LINKS); }
+            try {
+                synchronized (readers) {
+                    var lease = readers.get(job);
+                    if (lease == null) {
+                        var channel = java.nio.channels.FileChannel.open(path(job), java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+                        try { lease = new ReaderLease(channel, channel.lock(0, Long.MAX_VALUE, true)); }
+                        catch (IOException | RuntimeException failure) { channel.close(); throw failure; }
+                        readers.put(job, lease);
+                    }
+                    InputStream stream;
+                    try { stream = Files.newInputStream(path(job), LinkOption.NOFOLLOW_LINKS); }
+                    catch (IOException failure) { if (lease.count == 0) { readers.remove(job); lease.channel.close(); } throw failure; }
+                    lease.count++;
+                    return new java.io.FilterInputStream(stream) {
+                        private boolean closed;
+                        @Override public void close() throws IOException {
+                            synchronized (readers) {
+                                if (closed) { return; }
+                                closed = true;
+                                try { super.close(); }
+                                finally {
+                                    var current = readers.get(job);
+                                    if (--current.count == 0) { readers.remove(job); current.channel.close(); }
+                                }
+                            }
+                        }
+                    };
+                }
+            }
             catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact storage unavailable").asRuntimeException(); }
         });
     }
@@ -138,18 +167,43 @@ class JobArtifactStore {
                 catch (IllegalArgumentException ignored) { continue; }
                 var sizes = jdbc.sql("SELECT size_bytes FROM job_artifact WHERE job_id=:id")
                         .param("id",id).query(Long.class).optional();
-                if (sizes.isEmpty()) { Files.delete(file); }
+                if (sizes.isEmpty()) { deleteIdle(id); }
                 else if (!Files.isSymbolicLink(file) && Files.size(file)>sizes.get()) {
                     try (var data = new RandomAccessFile(file.toFile(), "rw")) { data.setLength(sizes.get()); }
                 }
             }
         } catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException(); }
-        var expired = jdbc.sql("SELECT job_id FROM job_artifact WHERE expires_at<=CURRENT_TIMESTAMP")
+        var expired = jdbc.sql("SELECT job_id FROM job_artifact WHERE expires_at<=CURRENT_TIMESTAMP OR (complete=false AND last_activity_at<CURRENT_TIMESTAMP-INTERVAL '5 minutes')")
                 .query(UUID.class).list();
         for (var id : expired) {
-            try { Files.deleteIfExists(path(id)); }
+            try { if (!deleteIdle(id)) { continue; } }
             catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact cleanup unavailable").asRuntimeException(); }
             jdbc.sql("DELETE FROM job_artifact WHERE job_id=:id").param("id",id).update();
+        }
+    }
+
+    // Advisory shared file locks work across replicas sharing the artifact volume.
+    // Leave both file and row charged until the last stream releases its lock.
+    private boolean deleteIdle(UUID id) throws IOException {
+        synchronized (readers) {
+            if (readers.containsKey(id)) { return false; }
+            if (!Files.exists(path(id), LinkOption.NOFOLLOW_LINKS)) { return true; }
+            try (var channel = java.nio.channels.FileChannel.open(path(id), java.nio.file.StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                try (var lease = channel.tryLock()) { if (lease == null) { return false; } }
+                catch (java.nio.channels.OverlappingFileLockException busy) { return false; }
+            }
+            // The PostgreSQL accounting lock prevents a concurrent new reader.
+            Files.deleteIfExists(path(id));
+            return true;
+        }
+    }
+
+    private static final class ReaderLease {
+        final java.nio.channels.FileChannel channel;
+        final java.nio.channels.FileLock lock;
+        int count;
+        ReaderLease(java.nio.channels.FileChannel channel, java.nio.channels.FileLock lock) {
+            this.channel = channel; this.lock = lock;
         }
     }
 

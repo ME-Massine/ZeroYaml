@@ -564,6 +564,8 @@ The Control Plane includes an execution deadline in each dispatch and persists
 the run's stop request and retry budget. See
 [Pipeline run configuration](./docs/architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries)
 for the operator API and its TLS and credential setup.
+The [v1 run summary contract](./docs/architecture/pipeline-orchestration.md#run-summary-api-v1)
+describes the persisted data available to clients polling a run by ID.
 
 ### Runner-facing gRPC endpoint
 

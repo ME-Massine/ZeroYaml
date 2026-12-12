@@ -67,6 +67,10 @@ class PipelineRunLifecycle {
 		return runs.find(runId);
 	}
 
+	Optional<PipelineRunSummary> summary(long runId) {
+		return runs.summary(runId, clock.instant());
+	}
+
 	/** Records an idempotent stop request. The worker reconciles it even after a restart. */
 	Optional<CancelResult> cancel(long runId) {
 		return runs.locked(runId, run -> {

@@ -19,6 +19,7 @@ import io.zeroyaml.controlplane.domain.pipeline.Pipeline;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineJob;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineJobTranslator;
 import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
+import io.zeroyaml.controlplane.domain.pipeline.PipelineTrigger;
 import io.zeroyaml.controlplane.events.JobLifecycleEvent;
 import io.zeroyaml.controlplane.events.JobLifecycleEventPublisher;
 
@@ -93,7 +94,13 @@ public class PipelineJobCreationService {
 	 * @throws InvalidExecutionPlanException if the source or a step is unsupported by the Runner
 	 */
 	public PipelineJobCreation createJobs(Pipeline pipeline) {
+		return createJobs(pipeline, PipelineTrigger.UNKNOWN);
+	}
+
+	/** Records the plan and the source that triggered its first creation. */
+	public PipelineJobCreation createJobs(Pipeline pipeline, PipelineTrigger trigger) {
 		Objects.requireNonNull(pipeline, "pipeline must not be null");
+		Objects.requireNonNull(trigger, "trigger must not be null");
 		validateSource(pipeline.source());
 		pipeline.steps().forEach(PipelineJobCreationService::validateExecution);
 
@@ -104,7 +111,7 @@ public class PipelineJobCreationService {
 				.collect(Collectors.toMap(step -> step.reference().jobId(), step -> step.reference().position()));
 		var planned = translator.translate(pipeline, clock.instant(), recordedDependencies, legacyPositions);
 		var created = new ArrayList<PipelineJob>();
-		jobs.recordPlan(planned, step -> {
+		jobs.recordPlan(planned, trigger, step -> {
 			created.add(step);
 			events.publish(JobLifecycleEvent.accepted(step));
 		});
