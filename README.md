@@ -208,3 +208,10 @@ The [project progress log](docs/project-progress.md) records completed work and 
 ## Contributing
 
 Read the [developer guide](DEVELOPER_GUIDE.md) and [working agreement](AGENTS.md) before opening a change. Contributions follow the active phase, reference a tracked issue, update the progress log and pass the repository checks before merge.
+
+## Job artifacts
+
+Jobs can publish the workspace `artifacts/` directory as a retained, run-scoped
+tar download. Capture is opt-in and uses the existing mTLS output listener. See
+[Job artifacts](docs/architecture/job-artifacts.md) for enablement, quotas,
+retention, download authentication, and verification.

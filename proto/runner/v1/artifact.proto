@@ -1,0 +1,21 @@
+﻿syntax = "proto3";
+package zeroyaml.runner.v1;
+option java_multiple_files = true;
+option java_package = "io.zeroyaml.contracts.runner.v1";
+option go_package = "github.com/MohamedMBG/ZeroYaml/runner/gen/runner/v1;runnerv1";
+// Optional service on the existing mTLS output listener. One opaque tar bundle
+// per Job; receivers never extract caller-controlled archive entries.
+service JobArtifactService {
+  rpc PutArtifact(PutArtifactRequest) returns (PutArtifactResponse);
+}
+message PutArtifactRequest {
+  string job_id = 1;
+  string runner_id = 2;
+  string instance_id = 3;
+  // Byte offset, starting at zero. Each content chunk is at most 65536 bytes.
+  int64 offset = 4;
+  bytes content = 5;
+  // A separate empty final request publishes the complete bundle atomically.
+  bool complete = 6;
+}
+message PutArtifactResponse {}

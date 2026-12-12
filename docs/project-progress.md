@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-10 (Phase 3 closeout and Phase 4 handoff)
+Last updated: 2026-12-11 (local issue #178 implementation)
 
 Current phase: 4
 
@@ -200,7 +200,20 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 ## In progress
 
-- Phase 4 implementation issues #175–#179 were in Backlog at the handoff.
+- Issue #178: local implementation on `feat/issue-178-job-artifacts` adds opt-in
+  Runner collection from `artifacts/`, bounded mTLS chunk uploads, persistent
+  filesystem bundles with PostgreSQL metadata (V7), retention and size quotas,
+  and authenticated HTTPS downloads scoped to a run and Job. This work is not
+  merged or released, and #178 remains open pending review and human merge.
+  See [Job artifacts](architecture/job-artifacts.md).
+  Local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
+  reported 661 tests, zero failures/errors, and three opt-in skips; Runner
+  `go test ./...`, `go vet ./...`, and the opt-in real-Docker artifact capture
+  regression passed. The working-tree Maven attempt hit the previously documented
+  editor/generated-class interference. Required remote checks and two approvals
+  remain pending.
+- Other Phase 4 work remains tracked separately. Issues #175 and #176 have
+  separate open pull requests and are outside this branch.
 
 ## Roadmap
 

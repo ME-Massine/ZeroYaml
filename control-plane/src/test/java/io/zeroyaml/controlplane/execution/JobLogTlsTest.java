@@ -67,7 +67,7 @@ class JobLogTlsTest {
 		jobs.add(job);
 		// Port zero is used only by this directly constructed test instance.
 		var server = new JobLogGrpcServer(new JobLogServerProperties(0, serverIdentity.certificate(), serverIdentity.key(), clientTrust),
-				new JobLogRecorder(jobs, logs));
+				new JobLogRecorder(jobs, logs), org.mockito.Mockito.mock(JobArtifactStore.class));
 		server.start();
 		try {
 			var request = AppendJobLogRequest.newBuilder().setProtocolVersion("runner.v1")
@@ -106,11 +106,32 @@ class JobLogTlsTest {
 		}
 	}
 
+    @Test
+    void artifactIngressBindsTheCertificateIdentityBeforeStorage() throws Exception {
+        var artifacts = org.mockito.Mockito.mock(JobArtifactStore.class);
+        var server = new JobLogGrpcServer(new JobLogServerProperties(0, serverIdentity.certificate(), serverIdentity.key(), clientTrust),
+                new JobLogRecorder(new InMemoryJobStore(), new InMemoryJobLogStore()), artifacts);
+        server.start();
+        var peer = channel(server.port(), runnerIdentity, true);
+        try {
+            var client = io.zeroyaml.contracts.runner.v1.JobArtifactServiceGrpc.newBlockingStub(peer).withDeadlineAfter(5, TimeUnit.SECONDS);
+            var job = java.util.UUID.randomUUID();
+            var request = io.zeroyaml.contracts.runner.v1.PutArtifactRequest.newBuilder().setJobId(job.toString())
+                    .setRunnerId("runner-1").setInstanceId("instance-1").setContent(ByteString.copyFromUtf8("tar")).build();
+            client.putArtifact(request);
+            org.mockito.Mockito.verify(artifacts).put(org.mockito.ArgumentMatchers.eq(job),org.mockito.ArgumentMatchers.eq("runner-1"),
+                    org.mockito.ArgumentMatchers.eq("instance-1"),org.mockito.ArgumentMatchers.eq(0L),org.mockito.AdditionalMatchers.aryEq(new byte[]{'t','a','r'}),org.mockito.ArgumentMatchers.eq(false));
+            var refused = assertThrows(StatusRuntimeException.class, () -> client.putArtifact(request.toBuilder().setRunnerId("other").build()));
+            assertEquals(Status.Code.PERMISSION_DENIED,refused.getStatus().getCode());
+            org.mockito.Mockito.verifyNoMoreInteractions(artifacts);
+        } finally { peer.shutdownNow().awaitTermination(5,TimeUnit.SECONDS); server.stop(); }
+    }
+
 	@Test
 	void disabledIngressDoesNotOpenAListenerAndPartialConfigurationFails() {
 		var disabled = new JobLogServerProperties(null, null, null, null);
 		disabled.validate();
-		var server = new JobLogGrpcServer(disabled, new JobLogRecorder(new InMemoryJobStore(), new InMemoryJobLogStore()));
+		var server = new JobLogGrpcServer(disabled, new JobLogRecorder(new InMemoryJobStore(), new InMemoryJobLogStore()), org.mockito.Mockito.mock(JobArtifactStore.class));
 		server.start();
 		assertFalse(server.isRunning());
 		assertThrows(IllegalStateException.class, () -> new JobLogServerProperties(50053, null, null, null).validate());

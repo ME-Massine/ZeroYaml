@@ -1094,3 +1094,10 @@ If you still do not understand where a change belongs, discuss the architecture 
 **Runner = execute.**
 
 Keep that distinction clear and the rest of the architecture becomes much easier to reason about.
+
+## Job artifacts
+
+Jobs can publish the workspace `artifacts/` directory as a retained, run-scoped
+tar download. Capture is opt-in and uses the existing mTLS output listener. See
+[Job artifacts](docs/architecture/job-artifacts.md) for enablement, quotas,
+retention, download authentication, and verification.

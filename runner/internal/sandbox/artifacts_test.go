@@ -1,0 +1,88 @@
+package sandbox
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+)
+
+type artifactSinkStub struct {
+	chunks   [][]byte
+	complete bool
+	fail     bool
+}
+
+func (s *artifactSinkStub) UploadArtifact(_ context.Context, _ string, _ int64, b []byte, complete bool) error {
+	if s.fail {
+		return errors.New("refused")
+	}
+	s.chunks = append(s.chunks, append([]byte(nil), b...))
+	s.complete = complete
+	return nil
+}
+func TestArtifactWriterPreservesBinaryChunksAndBounds(t *testing.T) {
+	sink := &artifactSinkStub{}
+	w := &artifactWriter{ctx: context.Background(), sink: sink, job: "job"}
+	data := bytes.Repeat([]byte{0, 255, 1}, 3000)
+	n, err := w.Write(data)
+	if err != nil || n != len(data) || w.offset != int64(n) {
+		t.Fatalf("write: %d %v", n, err)
+	}
+	if !bytes.Equal(bytes.Join(sink.chunks, nil), data) || sink.complete {
+		t.Fatal("data changed or prematurely published")
+	}
+	w.offset = 100 << 20
+	if _, err = w.Write([]byte{1}); err == nil {
+		t.Fatal("size bound missing")
+	}
+	sink.fail = true
+	w.offset = 0
+	if _, err = w.Write([]byte{1}); err == nil || w.offset != 0 {
+		t.Fatal("failed upload advanced")
+	}
+}
+
+func TestDockerExecutionCapturesArtifactBeforeCleanup(t *testing.T) {
+	root, revision := newDockerTestRepository(t)
+	for _, code := range []string{"0", "7"} {
+		sink := &artifactSinkStub{}
+		executor := New("docker", slog.Default(), nil, 5*time.Second).WithArtifacts("docker", sink)
+		spec := newDockerTestSpec(t, root, revision, 2*time.Minute, ".", "sh", "-c", "mkdir artifacts; printf output > artifacts/result.txt; exit "+code)
+		result := executor.Run(context.Background(), spec)
+		if result.ExitCode == nil {
+			t.Fatalf("no command outcome: %+v", result)
+		}
+		if !sink.complete {
+			t.Fatal("bundle not published")
+		}
+		archive := tar.NewReader(bytes.NewReader(bytes.Join(sink.chunks, nil)))
+		found := false
+		for {
+			header, err := archive.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if header.Typeflag == tar.TypeReg {
+				data, err := io.ReadAll(archive)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(data) == "output" {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatal("artifact missing from archive")
+		}
+		assertNoDockerResourcesRemain(t, result.ExecutionID)
+	}
+}

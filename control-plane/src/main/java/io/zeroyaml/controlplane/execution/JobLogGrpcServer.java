@@ -51,10 +51,12 @@ class JobLogGrpcServer implements SmartLifecycle {
 	private static final int MAX_QUEUED_TASKS = 2 * MAX_CONCURRENT_CALLS + 48 * MAX_CALLS_PER_CONNECTION;
 	private final JobLogServerProperties properties;
 	private final JobLogRecorder recorder;
+	private final JobArtifactStore artifacts;
 	private Server server;
 	private ExecutorService executor;
 
-	JobLogGrpcServer(JobLogServerProperties properties, JobLogRecorder recorder) {
+	JobLogGrpcServer(JobLogServerProperties properties, JobLogRecorder recorder, JobArtifactStore artifacts) {
+		this.artifacts = artifacts;
 		this.properties = properties;
 		this.recorder = recorder;
 	}
@@ -75,10 +77,12 @@ class JobLogGrpcServer implements SmartLifecycle {
 			server = NettyServerBuilder.forPort(properties.port(), credentials)
 					.executor(executor)
 					.maxConcurrentCallsPerConnection(MAX_CALLS_PER_CONNECTION)
-					.maxInboundMessageSize(8192)
+					.maxInboundMessageSize(73728)
 					.handshakeTimeout(5, TimeUnit.SECONDS)
 					.addStreamTracerFactory(callLimit.streamTracerFactory())
 					.addService(ServerInterceptors.intercept(new GrpcJobLogService(recorder),
+							new JobLogAuthentication(), callLimit))
+					.addService(ServerInterceptors.intercept(new GrpcJobArtifactService(artifacts),
 							new JobLogAuthentication(), callLimit))
 					.build().start();
 		} catch (IOException | RuntimeException exception) {

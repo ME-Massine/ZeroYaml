@@ -116,6 +116,7 @@ type dockerFunc func(ctx context.Context, args ...string) (string, error)
 // Sandbox runs Jobs in Docker containers. It holds no per-execution state, so
 // one instance may run concurrent executions.
 type Sandbox struct {
+	artifactCopy    func(context.Context, string, string) error
 	docker          dockerFunc
 	stream          dockerStreamFunc
 	logs            joblogs.Sink
@@ -133,6 +134,7 @@ type Sandbox struct {
 // container start was attempted; before that no command output can exist, so
 // Run sends no final marker.
 type jobOutput struct {
+	jobID   string
 	capture *joblogs.Capture
 	started bool
 }
@@ -187,7 +189,7 @@ func (s *Sandbox) Run(ctx context.Context, spec Spec) Result {
 	}
 	s.logger.InfoContext(ctx, "job execution starting", slog.String("execution_id", executionID))
 
-	output := &jobOutput{capture: joblogs.NewCapture(runCtx, spec.JobID, s.logs)}
+	output := &jobOutput{jobID: spec.JobID, capture: joblogs.NewCapture(runCtx, spec.JobID, s.logs)}
 	result := s.run(ctx, runCtx, executionID, spec, output)
 	result.ExecutionID = executionID
 	result.RunDeadlineExceeded = result.Outcome == OutcomeTimedOut && spec.DeadlineIsRunTimeout &&
@@ -375,6 +377,10 @@ func (s *Sandbox) runContainer(
 	}
 	if result.err != nil {
 		return 0, result.err
+	}
+
+	if output != nil && result.err == nil {
+		s.collectArtifacts(runCtx, containerID, output.jobID)
 	}
 
 	exitCode, err := strconv.ParseInt(strings.TrimSpace(result.output), 10, 32)

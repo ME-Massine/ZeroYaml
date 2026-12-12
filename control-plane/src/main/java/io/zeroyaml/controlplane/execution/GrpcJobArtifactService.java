@@ -1,0 +1,29 @@
+package io.zeroyaml.controlplane.execution;
+
+import java.util.UUID;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.stub.StreamObserver;
+import io.zeroyaml.contracts.runner.v1.JobArtifactServiceGrpc;
+import io.zeroyaml.contracts.runner.v1.PutArtifactRequest;
+import io.zeroyaml.contracts.runner.v1.PutArtifactResponse;
+
+/** Accepts bounded chunks only from the certificate identity assigned by dispatch. */
+class GrpcJobArtifactService extends JobArtifactServiceGrpc.JobArtifactServiceImplBase {
+    private final JobArtifactStore store;
+    GrpcJobArtifactService(JobArtifactStore store) { this.store = store; }
+    @Override
+    public void putArtifact(PutArtifactRequest request, StreamObserver<PutArtifactResponse> response) {
+        try {
+            if (!request.getRunnerId().equals(JobLogAuthentication.RUNNER_ID.get()) || request.getInstanceId().length()>256) {
+                throw Status.PERMISSION_DENIED.asRuntimeException();
+            }
+            store.put(UUID.fromString(request.getJobId()), request.getRunnerId(), request.getInstanceId(),
+                    request.getOffset(), request.getContent().toByteArray(), request.getComplete());
+            response.onNext(PutArtifactResponse.getDefaultInstance());
+            response.onCompleted();
+        } catch (IllegalArgumentException exception) { response.onError(Status.INVALID_ARGUMENT.asRuntimeException()); }
+        catch (StatusRuntimeException exception) { response.onError(exception); }
+        catch (RuntimeException exception) { response.onError(Status.INTERNAL.asRuntimeException()); }
+    }
+}
