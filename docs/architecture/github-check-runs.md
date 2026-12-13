@@ -13,7 +13,11 @@ unconnected repositories do not start a pipeline or create a check.
 | Succeeded | Success |
 | Failed or timed out | Failure |
 | Cancelled | Cancelled |
-| No supported build file or ambiguous inference | Skipped |
+| No supported build file | Skipped |
+| Conflicting build files | Failure |
+
+GitHub accepts a skipped check as passed when a branch requires it. Conflicting
+build files therefore fail the check, because ZeroYAML built and tested nothing.
 
 A failure from a recorded run identifies the first failed step, its failure
 code and exit code when present, and the [protected Job log endpoint](runner-job-logs.md).
@@ -59,7 +63,7 @@ A GitHub rate limit covers the whole installation token. The Control Plane
 instance that receives it pauses all check publication until the limit resets,
 and the refused attempt does not count toward the eight errors.
 
-A plan or outcome that PostgreSQL does not accept stays in memory, in order, and
+A check, plan, or outcome that PostgreSQL does not accept stays in memory, in order, and
 is written before the next publication. Pipeline execution does not wait for it.
 
 Pipeline execution has its own lifecycle. To disable publication, clear all three check

@@ -128,18 +128,20 @@ class GitHubCheckRunsIntegrationTest {
 		}
 	}
 
-	@Test
-	void publishesSkippedForANonExecutablePlanAndKeepsDistinctDeliveriesSeparate() {
+	@ParameterizedTest
+	@CsvSource({"UNSUPPORTED, skipped, no supported build file", "AMBIGUOUS, failure, conflicting build files"})
+	void publishesTheReasonNoPipelineRanAndKeepsDistinctDeliveriesSeparate(PreflightOutcome outcome, String conclusion,
+			String reason) {
 		var skipped = checks.record(PUSH);
 		assertEquals(skipped, checks.record(PUSH));
 		assertNotEquals(skipped, checks.record(push("delivery-2")));
-		checks.finishPreflight(skipped, PreflightOutcome.UNSUPPORTED);
+		checks.finishPreflight(skipped, outcome);
 
 		checks.publishBatch();
 
 		var update = updates(1).getFirst();
-		assertEquals("skipped", update.get("conclusion"));
-		assertTrue(((Map<?, ?>) update.get("output")).get("summary").toString().contains("no supported build file"));
+		assertEquals(conclusion, update.get("conclusion"));
+		assertTrue(((Map<?, ?>) update.get("output")).get("summary").toString().contains(reason));
 	}
 
 	@Test
@@ -175,6 +177,22 @@ class GitHubCheckRunsIntegrationTest {
 		var update = updates(1).getFirst();
 		assertEquals("queued", update.get("status"));
 		assertEquals(DETAILS + "/api/v1/pipeline-runs/" + run, update.get("details_url"));
+	}
+
+	@Test
+	void retriesALostCheckRecordBeforeItsPlanLink() {
+		var unstable = mock(JdbcClient.class);
+		var lost = new TransientDataAccessResourceException("connection lost");
+		when(unstable.sql(anyString())).thenThrow(lost, lost).thenAnswer(call -> jdbc.sql(call.getArgument(0)));
+		checks = new GitHubCheckRuns(unstable, lifecycle, client, clock);
+
+		checks.link(checks.record(PUSH), PLAN);
+		var run = insertRun();
+		jdbc.sql("UPDATE pipeline_run SET status = 'SUCCEEDED', completed_at = CURRENT_TIMESTAMP WHERE id = :id")
+				.param("id", run).update();
+		checks.publishBatch();
+
+		assertEquals("success", updates(1).getFirst().get("conclusion"));
 	}
 
 	@Test

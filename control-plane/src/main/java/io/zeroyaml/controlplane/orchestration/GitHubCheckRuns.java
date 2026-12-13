@@ -1,5 +1,6 @@
 package io.zeroyaml.controlplane.orchestration;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -73,33 +74,26 @@ class GitHubCheckRuns {
 		}
 	}
 
-	/** Returns the same durable identity for every delivery of this trigger. */
+	/**
+	 * Returns the same identity for every delivery of this trigger, or null when publication is disabled.
+	 * The identity is derived from the trigger, so later decisions can refer to a row that is still unwritten.
+	 */
 	UUID record(RepositoryPushEvent event) {
 		if (!client.enabled()) {
 			return null;
 		}
 		var repository = event.repository();
-		try {
-			jdbc.sql("""
-					INSERT INTO github_check_run (id, owner, repository, revision, delivery_id)
-					VALUES (:id, :owner, :repository, :revision, :delivery)
-					ON CONFLICT (owner, repository, revision, delivery_id) DO NOTHING
-					""").param("id", UUID.randomUUID()).param("owner", repository.owner()).param("repository", repository.name())
-					.param("revision", event.commitSha().value()).param("delivery", event.deliveryId()).update();
-			var id = jdbc.sql("""
-					SELECT id FROM github_check_run
-					WHERE owner = :owner AND repository = :repository AND revision = :revision AND delivery_id = :delivery
-					""").param("owner", repository.owner()).param("repository", repository.name())
-					.param("revision", event.commitSha().value()).param("delivery", event.deliveryId()).query(UUID.class).single();
-			jdbc.sql("""
-					UPDATE github_check_run SET publication_failures = 0, next_attempt_at = CURRENT_TIMESTAMP
-					WHERE id = :id AND publication_failures >= :limit
-					""").param("id", id).param("limit", MAX_FAILURES).update();
-			return id;
-		} catch (DataAccessException ex) {
-			log.warn("Could not record a GitHub check for delivery {} ({})", event.deliveryId(), ex.getClass().getSimpleName());
-			return null;
-		}
+		var revision = event.commitSha().value();
+		var id = UUID.nameUUIDFromBytes(String.join("/", repository.owner(), repository.name(), revision, event.deliveryId())
+				.getBytes(StandardCharsets.UTF_8));
+		recordDecision(id, () -> jdbc.sql("""
+				INSERT INTO github_check_run (id, owner, repository, revision, delivery_id)
+				VALUES (:id, :owner, :repository, :revision, :delivery)
+				ON CONFLICT (id) DO UPDATE SET publication_failures = 0, next_attempt_at = CURRENT_TIMESTAMP
+				WHERE github_check_run.publication_failures >= :limit
+				""").param("id", id).param("owner", repository.owner()).param("repository", repository.name())
+				.param("revision", revision).param("delivery", event.deliveryId()).param("limit", MAX_FAILURES).update());
+		return id;
 	}
 
 	/** Records the plan identity before Jobs enter the durable run, so publication can resume after a restart. */
@@ -250,7 +244,8 @@ class GitHubCheckRuns {
 			case "QUEUED", "PENDING", "RUNNING" -> null;
 			case "SUCCEEDED" -> "success";
 			case "CANCELLED" -> "cancelled";
-			case "UNSUPPORTED", "AMBIGUOUS" -> "skipped";
+			// GitHub accepts a skipped check as passed, so conflicting build files must fail instead.
+			case "UNSUPPORTED" -> "skipped";
 			default -> "failure";
 		};
 		var title = switch (check.desired()) {
@@ -258,7 +253,7 @@ class GitHubCheckRuns {
 			case "RUNNING" -> "Pipeline running";
 			case "SUCCEEDED" -> "Pipeline succeeded";
 			case "CANCELLED" -> "Pipeline cancelled";
-			case "UNSUPPORTED", "AMBIGUOUS" -> "Pipeline skipped";
+			case "UNSUPPORTED" -> "Pipeline skipped";
 			default -> "Pipeline failed";
 		};
 		body.put("status", conclusion != null ? "completed" : check.desired().equals("RUNNING") ? "in_progress" : "queued");
