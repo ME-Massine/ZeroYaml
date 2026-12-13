@@ -208,7 +208,9 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   See [Job artifacts](architecture/job-artifacts.md). PR #299 follow-up isolates
   sweeps from pipeline scheduling, retries only pre-write upload contention,
   and retains the archive lease through the final reader and failed commits.
-  Initial local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
+  Download interruption cannot close another reader's descriptor. Bulk storage
+  reconciliation runs only on the reaper, with each candidate rechecked under
+  the accounting lock. Initial local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
   reported 661 tests, zero failures/errors, and three opt-in skips; Runner
   `go test ./...`, `go vet ./...`, and the opt-in real-Docker artifact capture
   regression passed. The working-tree Maven attempt hit the previously documented

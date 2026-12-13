@@ -4,8 +4,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -113,6 +117,53 @@ class JobArtifactIntegrationTest {
         store.reap();
         store.put(other,"runner","instance",3,new byte[]{1},false);
         assertEquals(Status.Code.RESOURCE_EXHAUSTED,assertThrows(StatusRuntimeException.class,()->store.put(other,"runner","instance",4,new byte[]{1},false)).getStatus().getCode());
+    }
+
+    @Test void concurrentFirstChunksLeaveReconciliationToTheReaper() throws Exception {
+        store.put(job, "runner", "instance", 0, new byte[]{1}, false);
+        store.put(job, "runner", "instance", 1, new byte[0], true);
+        var orphan = directory.resolve(UUID.randomUUID()+".tar");
+        Files.createFile(orphan);
+        for (int n = 0; n < 127; n++) {
+            Files.createFile(directory.resolve(UUID.randomUUID()+".tar"));
+        }
+        var second = addRunnerJob(2);
+        var third = addRunnerJob(3);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var firstUpload = workers.submit(() -> startUpload(second, ready, start));
+            var secondUpload = workers.submit(() -> startUpload(third, ready, start));
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            firstUpload.get(10, TimeUnit.SECONDS);
+            secondUpload.get(10, TimeUnit.SECONDS);
+        }
+        assertEquals(1, Files.size(directory.resolve(second+".tar")));
+        assertEquals(1, Files.size(directory.resolve(third+".tar")));
+        assertTrue(Files.exists(orphan), "Upload admission must not reconcile unrelated files");
+        try (var published = store.open(run, job)) {
+            assertEquals(1, published.read());
+        }
+        assertTrue(Files.exists(orphan), "Download admission must not reconcile unrelated files");
+        store.reap();
+        assertFalse(Files.exists(orphan));
+        assertEquals(1, Files.size(directory.resolve(second+".tar")));
+        assertEquals(1, Files.size(directory.resolve(third+".tar")));
+    }
+
+    private UUID addRunnerJob(int position) {
+        var id = UUID.randomUUID();
+        jdbc.sql("INSERT INTO job(id,pipeline_run_id,step_name,step_position,repository_location,revision,command_json,working_directory,status,created_at,queued_at,runner_id,runner_instance_id,step_dependencies) VALUES (:id,:run,:step,:position,'https://example.test/repo','abc','[\"true\"]','.', 'QUEUED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'runner','instance','[]')")
+                .param("id", id).param("run", run).param("step", "upload-"+position).param("position", position).update();
+        return id;
+    }
+
+    private Void startUpload(UUID id, CountDownLatch ready, CountDownLatch start) throws InterruptedException {
+        ready.countDown();
+        assertTrue(start.await(5, TimeUnit.SECONDS));
+        store.put(id, "runner", "instance", 0, new byte[]{2}, false);
+        return null;
     }
 
     @Test void abandonedUploadsExpireWithoutWaitingForPublishedRetention() throws Exception {

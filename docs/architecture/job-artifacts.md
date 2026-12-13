@@ -68,12 +68,15 @@ happen before terminal status reporting. Expiry never extends on reads or writes
 Both staged and published bundles count toward quotas, with at most 1024 bundles.
 There is no eviction of unexpired output to make room for another Job.
 
-Expiry is checked on admission/download, with a periodic sweep requested every
-minute on a dedicated single worker without a queue. Artifact I/O cannot block
-the pipeline scheduler. An open download may finish after expiry. All readers
-in one process read from the same locked descriptor using independent offsets.
-Busy archives remain charged while the sweep continues and are retried on a
-later sweep. If a download's database transaction fails, its reader is released
+Admission and download enforce expiry without reconciling unrelated files. A
+periodic sweep requested every minute on a dedicated single worker inventories
+files outside the accounting lock, then takes that lock per candidate and
+rechecks its current state before changing anything. Unreclaimed bytes and
+entries remain charged. Artifact I/O cannot block the pipeline scheduler.
+An open download may finish after expiry. Readers in one process share a locked
+descriptor but keep independent offsets; an interrupted download cannot close
+the descriptor used by the others. Busy archives remain charged while the sweep
+continues and are retried on a later sweep. If a download's database transaction fails, its reader is released
 before returning an error. Metadata and files survive service restart. Filesystem
 loss cannot be repaired from metadata. Rollback of V8 requires disabling capture,
 backing up bundles and database together, and restoring a pre-V8 database backup;

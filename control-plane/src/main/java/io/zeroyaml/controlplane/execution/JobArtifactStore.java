@@ -2,11 +2,16 @@ package io.zeroyaml.controlplane.execution;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.LinkOption;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -61,15 +66,16 @@ class JobArtifactStore {
                 || (!complete && content.length == 0)) { throw Status.INVALID_ARGUMENT.asRuntimeException(); }
         transaction.executeWithoutResult(tx -> {
             lock();
-            if (offset == 0) { expire(); }
             var owner = jdbc.sql("SELECT pipeline_run_id, runner_id, runner_instance_id, status FROM job WHERE id = :id")
                     .param("id", job).query((rs, n) -> new Owner(rs.getObject(1, Long.class), rs.getString(2), rs.getString(3), rs.getString(4)))
                     .optional().orElseThrow(() -> Status.NOT_FOUND.asRuntimeException());
             if (!java.util.Set.of("QUEUED", "RUNNING").contains(owner.status()) || owner.run() == null || !runner.equals(owner.runner()) || !instance.equals(owner.instance())) {
                 throw Status.PERMISSION_DENIED.asRuntimeException();
             }
-            var existing = jdbc.sql("SELECT size_bytes, complete FROM job_artifact WHERE job_id = :id AND expires_at > CURRENT_TIMESTAMP")
-                    .param("id", job).query((rs,n) -> new Upload(rs.getLong(1), rs.getBoolean(2))).optional();
+            var existing = stored(job);
+            if (existing.isPresent() && existing.get().expired()) {
+                throw Status.FAILED_PRECONDITION.asRuntimeException();
+            }
             if (existing.isEmpty()) {
                 if (offset != 0 || complete) { throw Status.FAILED_PRECONDITION.asRuntimeException(); }
                 long count = jdbc.sql("SELECT COUNT(*) FROM job_artifact").query(Long.class).single();
@@ -78,7 +84,7 @@ class JobArtifactStore {
                         .param("id",job).param("run",owner.run())
                         .param("expiry",java.sql.Timestamp.from(Instant.now().plusSeconds(retentionSeconds))).update();
             }
-            var upload = existing.orElse(new Upload(0, false));
+            var upload = existing.orElse(new Stored(job, 0, false, false));
             if (upload.complete() || upload.size() != offset) { throw Status.FAILED_PRECONDITION.asRuntimeException(); }
             long total = physicalBytes();
             try {
@@ -113,7 +119,6 @@ class JobArtifactStore {
         try {
             return transaction.execute(tx -> {
                 lock();
-                expire();
                 var found = jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
                         .param("id",job).param("run",run).query(Long.class).single();
                 if (found == 0) { return null; }
@@ -140,35 +145,72 @@ class JobArtifactStore {
         jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
     }
 
-    /** Periodic reclamation also runs when no uploads or downloads arrive. */
-    void reap() {
-        if (enabled()) { transaction.executeWithoutResult(tx -> { lock(); expire(); }); }
+    private static final String STORED = """
+            SELECT job_id, size_bytes, complete, expires_at <= CURRENT_TIMESTAMP
+                    OR (NOT complete AND last_activity_at < CURRENT_TIMESTAMP - INTERVAL '5 minutes') AS expired
+            FROM job_artifact
+            """;
+
+    private Optional<Stored> stored(UUID id) {
+        return jdbc.sql(STORED + " WHERE job_id=:id").param("id", id)
+                .query(JobArtifactStore::stored).optional();
     }
 
-    private void expire() {
-        // Reconcile append-before-commit crashes and rolled-back first chunks.
+    private static Stored stored(ResultSet row, int rowNumber) throws SQLException {
+        return new Stored(row.getObject(1, UUID.class), row.getLong(2), row.getBoolean(3), row.getBoolean(4));
+    }
+
+    /** Inventory is off the request path and does not hold the accounting lock. */
+    void reap() {
+        if (!enabled()) { return; }
+        var rows = new HashMap<UUID, Stored>();
+        jdbc.sql(STORED).query(JobArtifactStore::stored).list().forEach(row -> rows.put(row.id(), row));
         try (var files = Files.newDirectoryStream(root, "*.tar")) {
             for (var file : files) {
                 UUID id;
                 try { id = UUID.fromString(file.getFileName().toString().replace(".tar", "")); }
                 catch (IllegalArgumentException ignored) { continue; }
-                var stored = jdbc.sql("SELECT size_bytes, complete FROM job_artifact WHERE job_id=:id")
-                        .param("id",id).query((rs,n) -> new Upload(rs.getLong(1), rs.getBoolean(2))).optional();
-                if (stored.isEmpty()) { ArtifactReadLeases.deleteIdle(file); }
-                // Only staged uploads can have uncommitted bytes. Never open a second
-                // descriptor for a published archive that this JVM could be serving.
-                else if (!stored.get().complete() && !Files.isSymbolicLink(file) && Files.size(file) > stored.get().size()) {
-                    try (var data = new RandomAccessFile(file.toFile(), "rw")) { data.setLength(stored.get().size()); }
+                if (!file.equals(path(id))) { continue; }
+                var row = rows.remove(id);
+                try {
+                    if (row == null || row.expired() || hasUncommittedTail(file, row)) {
+                        reconcile(id);
+                    }
+                } catch (NoSuchFileException alreadyGone) {
+                    // Another replica can remove a file after the inventory read.
                 }
             }
-        } catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException(); }
-        var expired = jdbc.sql("SELECT job_id FROM job_artifact WHERE expires_at<=CURRENT_TIMESTAMP OR (complete=false AND last_activity_at<CURRENT_TIMESTAMP-INTERVAL '5 minutes')")
-                .query(UUID.class).list();
-        for (var id : expired) {
-            try { if (!ArtifactReadLeases.deleteIdle(path(id))) { continue; } }
-            catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact cleanup unavailable").asRuntimeException(); }
-            jdbc.sql("DELETE FROM job_artifact WHERE job_id=:id").param("id",id).update();
+        } catch (IOException exception) {
+            throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException();
         }
+        rows.values().stream().filter(Stored::expired).forEach(row -> reconcile(row.id()));
+    }
+
+    private void reconcile(UUID id) {
+        transaction.executeWithoutResult(tx -> {
+            lock();
+            // Uploads and another reaper can change the snapshot before this transaction.
+            var row = stored(id);
+            var archive = path(id);
+            try {
+                if (row.isEmpty() || row.get().expired()) {
+                    if (ArtifactReadLeases.deleteIdle(archive) && row.isPresent()) {
+                        jdbc.sql("DELETE FROM job_artifact WHERE job_id=:id").param("id", id).update();
+                    }
+                } else if (hasUncommittedTail(archive, row.get())) {
+                    try (var data = new RandomAccessFile(archive.toFile(), "rw")) {
+                        data.setLength(row.get().size());
+                    }
+                }
+            } catch (IOException exception) {
+                throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException();
+            }
+        });
+    }
+
+    private static boolean hasUncommittedTail(Path file, Stored row) throws IOException {
+        // Never open another descriptor for an archive that could be serving a download.
+        return !row.complete() && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > row.size();
     }
 
     private long physicalBytes() {
@@ -185,6 +227,6 @@ class JobArtifactStore {
     }
 
     private Path path(UUID id) { return root.resolve(id + ".tar"); }
-    private record Upload(long size, boolean complete) { }
+    private record Stored(UUID id, long size, boolean complete, boolean expired) { }
     private record Owner(Long run, String runner, String instance, String status) { }
 }

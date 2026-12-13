@@ -2,10 +2,12 @@ package io.zeroyaml.controlplane.execution;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.InterruptedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import com.sun.nio.file.ExtendedOpenOption;
@@ -32,6 +34,27 @@ class ArtifactReadLeasesTest {
         }
         assertTrue(anotherJvmCanReclaim(archive));
         assertFalse(Files.exists(archive));
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void interruptedDownloadDoesNotBreakAnotherReaderOrReleaseTheLock() throws Exception {
+        var archive = Files.write(directory.resolve("interrupted.tar"), new byte[] { 10, 20, 30 });
+        try (var first = ArtifactReadLeases.open(archive); var second = ArtifactReadLeases.open(archive)) {
+            assertEquals(10, second.read());
+            var read = new FutureTask<>(() -> {
+                Thread.currentThread().interrupt();
+                assertThrows(InterruptedIOException.class, first::read);
+                assertTrue(Thread.currentThread().isInterrupted());
+                return null;
+            });
+            Thread.ofVirtual().start(read);
+            read.get(5, TimeUnit.SECONDS);
+            first.close();
+            assertFalse(anotherJvmCanReclaim(archive));
+            assertArrayEquals(new byte[] { 20, 30 }, second.readAllBytes());
+        }
+        assertTrue(anotherJvmCanReclaim(archive));
     }
 
     @Test

@@ -2,7 +2,8 @@ package io.zeroyaml.controlplane.execution;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
+import java.io.InterruptedIOException;
+import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.FileSystemException;
@@ -31,15 +32,20 @@ final class ArtifactReadLeases {
         synchronized (readers) {
             var lease = readers.get(archive);
             if (lease == null) {
-                var channel = FileChannel.open(archive, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+                // The private archive directory and the database accounting lock exclude
+                // concurrent replacement by the service. Never open non-archive entries.
+                if (!Files.isRegularFile(archive, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Invalid artifact path");
+                }
+                var file = new RandomAccessFile(archive.toFile(), "r");
                 try {
-                    // POSIX record locks are process-scoped: closing ANY descriptor for this
-                    // inode can drop the lock. Readers must use positional reads on this channel.
-                    channel.lock(0, Long.MAX_VALUE, true);
-                    lease = new Lease(channel);
+                    // On POSIX, closing any descriptor for this inode can drop its lock.
+                    // Use the owning file for I/O, not the interruptible locking channel.
+                    file.getChannel().lock(0, Long.MAX_VALUE, true);
+                    lease = new Lease(file);
                     readers.put(archive, lease);
                 } catch (IOException | RuntimeException | Error failure) {
-                    try { channel.close(); }
+                    try { file.close(); }
                     catch (IOException closeFailure) { failure.addSuppressed(closeFailure); }
                     throw failure;
                 }
@@ -75,11 +81,20 @@ final class ArtifactReadLeases {
     }
 
     private static final class Lease {
-        final FileChannel channel;
+        final RandomAccessFile file;
         int count;
 
-        Lease(FileChannel channel) {
-            this.channel = channel;
+        Lease(RandomAccessFile file) {
+            this.file = file;
+        }
+
+        synchronized int read(long position, byte[] bytes, int offset, int length) throws IOException {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("Artifact download was interrupted");
+            }
+            // Each reader owns its offset; protect only the shared descriptor's seek/read.
+            file.seek(position);
+            return file.read(bytes, offset, length);
         }
     }
 
@@ -105,7 +120,7 @@ final class ArtifactReadLeases {
             Objects.checkFromIndexSize(offset, length, bytes.length);
             if (closed) { throw new IOException("Artifact download is closed"); }
             if (length == 0) { return 0; }
-            int read = lease.channel.read(ByteBuffer.wrap(bytes, offset, length), position);
+            int read = lease.read(position, bytes, offset, length);
             if (read > 0) { position += read; }
             return read;
         }
@@ -117,7 +132,7 @@ final class ArtifactReadLeases {
             synchronized (readers) {
                 if (--lease.count == 0) {
                     readers.remove(archive);
-                    lease.channel.close();
+                    lease.file.close();
                 }
             }
         }
