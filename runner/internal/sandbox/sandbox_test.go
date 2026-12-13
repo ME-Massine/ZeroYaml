@@ -689,6 +689,62 @@ func assertOption(t *testing.T, args []string, option string, value string) {
 	t.Errorf("args %v do not contain %s %s", args, option, value)
 }
 
+func TestArtifactCaptureLeavesTimeToReportSuccessfulJob(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		remaining   time.Duration
+		wantCapture time.Duration
+	}{
+		{name: "skip near deadline", remaining: 8 * time.Second},
+		{name: "shorten a stalled capture", remaining: 40 * time.Second, wantCapture: 15 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				docker := newFakeDocker()
+				executor := newTestSandbox(docker)
+				executor.cleanupTimeout = 3 * time.Second
+				executor.artifactReportTimeout = 4 * time.Second
+				original := executor.docker
+				executor.docker = func(ctx context.Context, args ...string) (string, error) {
+					if args[0] == "wait" && args[len(args)-1] == "job-id" {
+						time.Sleep(time.Minute - tc.remaining)
+					}
+					if args[0] == "rm" && args[len(args)-1] == "job-id" ||
+						args[0] == "volume" && args[1] == "rm" {
+						time.Sleep(2 * time.Second)
+					}
+					return original(ctx, args...)
+				}
+				called := false
+				var spent time.Duration
+				executor.artifactCopy = func(ctx context.Context, _, _ string) error {
+					called = true
+					start := time.Now()
+					<-ctx.Done()
+					spent = time.Since(start)
+					return ctx.Err()
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				spec := testSpec()
+				spec.DeadlineIsRunTimeout = true
+				result := executor.Run(ctx, spec)
+				if result.Outcome != OutcomeSucceeded || result.CleanupIncomplete {
+					t.Fatalf("result = %+v, want successful job after cleanup", result)
+				}
+				if called != (tc.wantCapture > 0) || spent != tc.wantCapture {
+					t.Fatalf("capture called = %v and ran for %v, want budget %v", called, spent, tc.wantCapture)
+				}
+				// Terminal status reporting starts after the sandbox returns.
+				time.Sleep(3 * time.Second)
+				if ctx.Err() != nil {
+					t.Fatal("job result could no longer be reported before the run deadline")
+				}
+			})
+		})
+	}
+}
+
 func TestTimeoutCauseSurvivesCleanupCrossingTheParentDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		docker := newFakeDocker()

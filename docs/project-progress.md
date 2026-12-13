@@ -210,7 +210,12 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   and retains the archive lease through the final reader and failed commits.
   Download interruption cannot close another reader's descriptor. Bulk storage
   reconciliation runs only on the reaper, with each candidate rechecked under
-  the accounting lock. Initial local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
+  the accounting lock. The next follow-up reserves cleanup, log flush, and
+  terminal reporting time before artifact capture. V9 accounts for upload
+  bytes incrementally, preserving a durable charge across failed writes or
+  commit, and download admission does not wait on the accounting lock.
+  Runner tests and vet passed; a PostgreSQL 17 smoke verified V9 startup,
+  rollback accounting, reaping, and nonblocking downloads. Initial local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
   reported 661 tests, zero failures/errors, and three opt-in skips; Runner
   `go test ./...`, `go vet ./...`, and the opt-in real-Docker artifact capture
   regression passed. The working-tree Maven attempt hit the previously documented

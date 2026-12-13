@@ -114,7 +114,7 @@ func run() error {
 		if value != "true" || logReporter == nil {
 			return fmt.Errorf("artifact capture requires true and configured mTLS output delivery")
 		}
-		executionSandbox.WithArtifacts(dockerBinary, logReporter)
+		executionSandbox.WithArtifacts(dockerBinary, logReporter, cfg.StatusReportTimeout)
 	}
 	dispatcher := jobexecution.NewDispatcher(
 		ctx,

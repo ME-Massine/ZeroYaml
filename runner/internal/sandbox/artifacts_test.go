@@ -59,7 +59,7 @@ func TestDockerExecutionCapturesArtifactBeforeCleanup(t *testing.T) {
 	root, revision := newDockerTestRepository(t)
 	for _, code := range []string{"0", "7"} {
 		sink := &artifactSinkStub{}
-		executor := New("docker", slog.Default(), nil, 5*time.Second).WithArtifacts("docker", sink)
+		executor := New("docker", slog.Default(), nil, 5*time.Second).WithArtifacts("docker", sink, 5*time.Second)
 		spec := newDockerTestSpec(t, root, revision, 2*time.Minute, ".", "sh", "-c", "mkdir artifacts; printf output > artifacts/result.txt; exit "+code)
 		result := executor.Run(context.Background(), spec)
 		if result.ExitCode == nil {

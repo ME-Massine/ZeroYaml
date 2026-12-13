@@ -32,7 +32,12 @@ headers and padding; larger server limits do not increase this bound.
 Use a persistent volume and back up it and PostgreSQL together. All Control Plane
 replicas must see the same private directory. A PostgreSQL advisory transaction
 lock serializes accounting and file operations across replicas. The service does
-not provision filesystem permissions; deployment must keep the directory private.
+not provision filesystem permissions; deployment must keep the directory private
+and avoid out-of-band file edits. Stop old Control Plane artifact writers before
+upgrading to V9: older writers do not reserve bytes in the new ledger. V9 rejects
+new uploads until the background worker charges existing files. The configured
+database pool must allow at least two connections for a quota reservation,
+in addition to capacity for unrelated Control Plane work.
 
 ## Capture and publication
 
@@ -44,8 +49,10 @@ Control Plane stores opaque bytes under a server-derived UUID filename and never
 extracts or executes entries. Consumers must inspect archives before extraction,
 including any links or filenames produced by an untrusted Job.
 
-Collection is bounded by two minutes and the remaining execution deadline. It is
-skipped after timeout, cancellation, checkout failure, or Runner shutdown. Missing
+Collection is bounded by two minutes and is shortened or skipped to leave time
+for Docker cleanup, final job-log flushing, and the configured terminal status
+report timeout before the execution deadline. It is also skipped after timeout,
+cancellation, checkout failure, or Runner shutdown. Missing
 directories, oversize output, or delivery failures produce a safe warning and
 preserve the original command outcome. Cleanup always follows collection. No
 automatic retry occurs after a write or an ambiguous failure; a failed upload
@@ -62,11 +69,15 @@ contention returns `ABORTED` before any write. Old servers return
 No protobuf numbers or existing lifecycle states change.
 
 V8 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
-Only committed, complete bundles can be read. Uncommitted appended tails and
-orphaned first chunks are reclaimed during recovery. Collection and publication
-happen before terminal status reporting. Expiry never extends on reads or writes.
-Both staged and published bundles count toward quotas, with at most 1024 bundles.
-There is no eviction of unexpired output to make room for another Job.
+V9 adds a durable aggregate and per-archive charges. An upload reserves any
+additional bytes in a separate commit before writing, while retaining the
+accounting lock. Admission reads the ledger and does not scan the volume.
+The reaper releases excess charge only after truncating a rolled-back tail or
+reclaiming an orphan, including if its Job record was removed. Only committed,
+complete bundles can be read. Collection and publication happen before terminal
+status reporting. Expiry never extends on reads or writes. Both staged and
+published bundles count toward quotas, with at most 1024 bundles. There is no
+eviction of unexpired output to make room for another Job.
 
 Admission and download enforce expiry without reconciling unrelated files. A
 periodic sweep requested every minute on a dedicated single worker inventories
@@ -92,7 +103,9 @@ The reader uses `ZEROYAML_JOB_LOGS_READ_TOKEN` and the existing native HTTPS
 policy: TLS plus explicit `server.forward-headers-strategy=NONE` are required.
 Missing/incorrect tokens return `401`, plaintext returns `403`, and a disabled
 reader returns `404`. Unknown, mismatched-run, unpublished, disabled-storage, and
-expired bundles return `404`. The shared operator token grants access to every
+expired bundles return `404`. Only one artifact download can open its stream at a
+time per replica; opening does not wait for the accounting lock. Temporary
+contention returns `503` with `Retry-After: 1`. The shared operator token grants access to every
 retained artifact; user-level authorization and a browser UI are outside #178.
 Artifact contents may contain secrets; there is no automatic redaction.
 

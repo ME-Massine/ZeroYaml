@@ -11,8 +11,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -20,6 +22,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import io.grpc.Status;
 
 /** Persistent opaque bundles. A database lock serializes filesystem accounting across requests.
@@ -30,6 +33,9 @@ import io.grpc.Status;
 class JobArtifactStore {
     private final JdbcClient jdbc;
     private final TransactionTemplate transaction;
+    private final TransactionTemplate quotaReservation;
+    private final ArtifactDiskQuota quota;
+    private final Semaphore downloadAdmission = new Semaphore(1);
     private final Path root;
     private final long maxJob;
     private final long maxTotal;
@@ -42,6 +48,9 @@ class JobArtifactStore {
             @Value("${zeroyaml.artifacts.retention-seconds:604800}") long retentionSeconds) throws IOException {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(transactions);
+        this.quotaReservation = new TransactionTemplate(transactions);
+        this.quotaReservation.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.quota = new ArtifactDiskQuota(jdbc);
         var configuredRoot = directory.isBlank() ? null : Path.of(directory).toAbsolutePath().normalize();
         this.maxJob = maxJob;
         this.maxTotal = maxTotal;
@@ -66,6 +75,9 @@ class JobArtifactStore {
                 || (!complete && content.length == 0)) { throw Status.INVALID_ARGUMENT.asRuntimeException(); }
         transaction.executeWithoutResult(tx -> {
             lock();
+            if (!quota.initialized()) {
+                throw Status.UNAVAILABLE.withDescription("Artifact quota inventory is not ready").asRuntimeException();
+            }
             var owner = jdbc.sql("SELECT pipeline_run_id, runner_id, runner_instance_id, status FROM job WHERE id = :id")
                     .param("id", job).query((rs, n) -> new Owner(rs.getObject(1, Long.class), rs.getString(2), rs.getString(3), rs.getString(4)))
                     .optional().orElseThrow(() -> Status.NOT_FOUND.asRuntimeException());
@@ -86,15 +98,18 @@ class JobArtifactStore {
             }
             var upload = existing.orElse(new Stored(job, 0, false, false));
             if (upload.complete() || upload.size() != offset) { throw Status.FAILED_PRECONDITION.asRuntimeException(); }
-            long total = physicalBytes();
-            try {
-                // Rewriting an uncommitted tail does not allocate those bytes twice.
-                if (Files.exists(path(job), LinkOption.NOFOLLOW_LINKS)) {
-                    total -= Math.max(0, Files.size(path(job)) - offset);
-                }
-            } catch (IOException exception) { throw Status.INTERNAL.asRuntimeException(); }
-            if (offset > maxJob - content.length || total > maxTotal - content.length) {
+            if (offset > maxJob - content.length) { throw Status.RESOURCE_EXHAUSTED.asRuntimeException(); }
+            long nextBytes = offset + content.length;
+            long priorCharge = quota.charge(job);
+            if (quota.usedBytes() - priorCharge > maxTotal - nextBytes) {
                 throw Status.RESOURCE_EXHAUSTED.asRuntimeException();
+            }
+            long reservedBytes = Math.max(priorCharge, nextBytes);
+            if (reservedBytes > priorCharge) {
+                // Commit the charge before touching disk. The outer transaction keeps the
+                // advisory lock, so other replicas cannot spend or reclaim this reservation.
+                // This inner transaction must only touch quota rows, never the lock or job row.
+                quotaReservation.executeWithoutResult(tx2 -> quota.setCharge(job, priorCharge, reservedBytes));
             }
             var path = path(job);
             try {
@@ -109,16 +124,22 @@ class JobArtifactStore {
                 }
             } catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact storage unavailable").asRuntimeException(); }
             jdbc.sql("UPDATE job_artifact SET size_bytes=:size, complete=:complete, last_activity_at=CURRENT_TIMESTAMP WHERE job_id=:id")
-                    .param("size", offset + content.length).param("complete",complete).param("id",job).update();
+                    .param("size", nextBytes).param("complete",complete).param("id",job).update();
+            // Release a replaced tail only after the archive has been synced. If this
+            // transaction rolls back, the separate durable reservation remains charged.
+            quota.setCharge(job, reservedBytes, nextBytes);
         });
     }
 
     InputStream open(long run, UUID job) {
         if (!enabled()) { return null; }
+        if (!downloadAdmission.tryAcquire()) { throw new DownloadBusy(); }
         var opened = new AtomicReference<InputStream>();
         try {
             return transaction.execute(tx -> {
-                lock();
+                if (!jdbc.sql("SELECT pg_try_advisory_xact_lock(178178)").query(Boolean.class).single()) {
+                    throw new DownloadBusy();
+                }
                 var found = jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
                         .param("id",job).param("run",run).query(Long.class).single();
                 if (found == 0) { return null; }
@@ -138,8 +159,12 @@ class JobArtifactStore {
                 catch (IOException closeFailure) { failure.addSuppressed(closeFailure); }
             }
             throw failure;
+        } finally {
+            downloadAdmission.release();
         }
     }
+
+    static final class DownloadBusy extends RuntimeException { }
 
     private void lock() {
         jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
@@ -163,27 +188,45 @@ class JobArtifactStore {
     /** Inventory is off the request path and does not hold the accounting lock. */
     void reap() {
         if (!enabled()) { return; }
+        var physical = inventory();
+        if (!quota.initialized()) {
+            // V9 upgrades charge existing archives before new uploads can write any bytes.
+            transaction.executeWithoutResult(tx -> { lock(); quota.initialize(physical); });
+        }
         var rows = new HashMap<UUID, Stored>();
         jdbc.sql(STORED).query(JobArtifactStore::stored).list().forEach(row -> rows.put(row.id(), row));
+        var charges = quota.charges();
+        for (var entry : physical.entrySet()) {
+            var id = entry.getKey();
+            var row = rows.remove(id);
+            var charged = charges.remove(id);
+            long actual = entry.getValue();
+            if (row == null || row.expired() || (!row.complete() && actual > row.size())
+                    || (charged == null ? 0L : charged) != actual) {
+                reconcile(id);
+            }
+        }
+        // A failed first append can have a durable charge but no file or metadata.
+        charges.keySet().forEach(this::reconcile);
+        rows.values().stream().filter(Stored::expired).filter(row -> !charges.containsKey(row.id()))
+                .forEach(row -> reconcile(row.id()));
+    }
+
+    private Map<UUID, Long> inventory() {
+        var physical = new HashMap<UUID, Long>();
         try (var files = Files.newDirectoryStream(root, "*.tar")) {
             for (var file : files) {
+                var name = file.getFileName().toString();
                 UUID id;
-                try { id = UUID.fromString(file.getFileName().toString().replace(".tar", "")); }
-                catch (IllegalArgumentException ignored) { continue; }
-                if (!file.equals(path(id))) { continue; }
-                var row = rows.remove(id);
-                try {
-                    if (row == null || row.expired() || hasUncommittedTail(file, row)) {
-                        reconcile(id);
-                    }
-                } catch (NoSuchFileException alreadyGone) {
-                    // Another replica can remove a file after the inventory read.
-                }
+                try { id = UUID.fromString(name.substring(0, name.length() - 4)); }
+                catch (IllegalArgumentException invalidName) { throw new IOException("Invalid artifact name", invalidName); }
+                if (!file.equals(path(id))) { throw new IOException("Invalid artifact name"); }
+                physical.put(id, physicalSize(file));
             }
         } catch (IOException exception) {
-            throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException();
+            throw Status.INTERNAL.withDescription("Artifact inventory unavailable").asRuntimeException();
         }
-        rows.values().stream().filter(Stored::expired).forEach(row -> reconcile(row.id()));
+        return physical;
     }
 
     private void reconcile(UUID id) {
@@ -200,8 +243,10 @@ class JobArtifactStore {
                 } else if (hasUncommittedTail(archive, row.get())) {
                     try (var data = new RandomAccessFile(archive.toFile(), "rw")) {
                         data.setLength(row.get().size());
+                        data.getFD().sync();
                     }
                 }
+                quota.setCharge(id, quota.charge(id), physicalSize(archive));
             } catch (IOException exception) {
                 throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException();
             }
@@ -213,17 +258,14 @@ class JobArtifactStore {
         return !row.complete() && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > row.size();
     }
 
-    private long physicalBytes() {
-        long total = 0;
-        try (var files = Files.newDirectoryStream(root, "*.tar")) {
-            for (var file : files) {
-                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) { throw new IOException("invalid archive file"); }
-                total = Math.addExact(total, Files.size(file));
-            }
-        } catch (IOException | ArithmeticException exception) {
-            throw Status.INTERNAL.withDescription("Artifact accounting unavailable").asRuntimeException();
+    private static long physicalSize(Path file) throws IOException {
+        try {
+            var attrs = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) { throw new IOException("Invalid artifact path"); }
+            return attrs.size();
+        } catch (NoSuchFileException alreadyGone) {
+            return 0;
         }
-        return total;
     }
 
     private Path path(UUID id) { return root.resolve(id + ".tar"); }

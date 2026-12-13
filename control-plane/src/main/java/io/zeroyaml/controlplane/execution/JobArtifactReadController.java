@@ -90,7 +90,13 @@ class JobArtifactReadController {
 		} catch (IllegalArgumentException exception) {
 			return ResponseEntity.badRequest().build();
 		}
-		var records = artifacts.open(runId, id.value());
+		java.io.InputStream records;
+		try {
+			records = artifacts.open(runId, id.value());
+		} catch (JobArtifactStore.DownloadBusy busy) {
+			return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+					.header(HttpHeaders.RETRY_AFTER, "1").build();
+		}
 		if (records == null) {
 			return ResponseEntity.notFound().build();
 		}

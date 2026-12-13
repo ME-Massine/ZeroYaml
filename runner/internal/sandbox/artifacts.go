@@ -13,7 +13,9 @@ import (
 
 // WithArtifacts enables best-effort opaque archive delivery. Call before sharing
 // the sandbox. The command has exited before collection; cleanup always follows.
-func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink) *Sandbox {
+// reportTimeout is the terminal status reporter's configured RPC budget.
+func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink, reportTimeout time.Duration) *Sandbox {
+	s.artifactReportTimeout = reportTimeout
 	s.artifactCopy = func(ctx context.Context, container, job string) error {
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		command := exec.CommandContext(ctx, binary, "cp", container+":/workspace/artifacts/.", "-")
@@ -78,7 +80,22 @@ func (s *Sandbox) collectArtifacts(ctx context.Context, container, job string) {
 	if ctx.Err() != nil {
 		return
 	}
-	captureCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	budget := 2 * time.Minute
+	if deadline, ok := ctx.Deadline(); ok {
+		// Reserve both Docker removals (container and workspace), CLI shutdown
+		// allowances for the copy and both removals, and the terminal report.
+		// A log sink can also need its final post-cleanup flush.
+		cutoff := deadline.Add(-s.cleanupTimeout).Add(-s.cleanupTimeout).
+			Add(-3 * commandWaitDelay).Add(-s.artifactReportTimeout)
+		if s.logs != nil {
+			cutoff = cutoff.Add(-s.logFinalTimeout)
+		}
+		budget = min(budget, time.Until(cutoff))
+		if budget <= 0 {
+			return
+		}
+	}
+	captureCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if err := s.artifactCopy(captureCtx, container, job); err != nil {
 		s.logger.WarnContext(ctx, "job artifact unavailable", slog.String("job_id", job))

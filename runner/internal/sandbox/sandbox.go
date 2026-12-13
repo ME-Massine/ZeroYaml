@@ -116,14 +116,15 @@ type dockerFunc func(ctx context.Context, args ...string) (string, error)
 // Sandbox runs Jobs in Docker containers. It holds no per-execution state, so
 // one instance may run concurrent executions.
 type Sandbox struct {
-	artifactCopy    func(context.Context, string, string) error
-	docker          dockerFunc
-	stream          dockerStreamFunc
-	logs            joblogs.Sink
-	newID           func() (string, error)
-	newClaim        func() (string, error)
-	cleanupTimeout  time.Duration
-	logFinalTimeout time.Duration
+	artifactCopy          func(context.Context, string, string) error
+	artifactReportTimeout time.Duration
+	docker                dockerFunc
+	stream                dockerStreamFunc
+	logs                  joblogs.Sink
+	newID                 func() (string, error)
+	newClaim              func() (string, error)
+	cleanupTimeout        time.Duration
+	logFinalTimeout       time.Duration
 	// logCloseTimeout replaces logFinalTimeout after a cancellation.
 	logCloseTimeout time.Duration
 	logDrainTimeout time.Duration

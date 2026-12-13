@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -21,6 +22,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.boot.web.server.autoconfigure.ServerProperties;
 import org.springframework.boot.web.server.Ssl;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -54,12 +56,23 @@ class JobArtifactIntegrationTest {
 
     @BeforeEach void setup() throws Exception {
         jdbc.sql("DELETE FROM job_artifact").update();
+        resetQuota();
         job=UUID.randomUUID();
         run=jdbc.sql("INSERT INTO pipeline_run(pipeline_id,repository_location,revision,created_at) VALUES (:id,'https://example.test/repo','abc',CURRENT_TIMESTAMP) RETURNING id")
                 .param("id",UUID.randomUUID()).query(Long.class).single();
         jdbc.sql("INSERT INTO job(id,pipeline_run_id,step_name,step_position,repository_location,revision,command_json,working_directory,status,created_at,queued_at,runner_id,runner_instance_id,step_dependencies) VALUES (:id,:run,'build',1,'https://example.test/repo','abc','[\"true\"]','.', 'QUEUED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'runner','instance','[]')")
                 .param("id",job).param("run",run).update();
         store=new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+        store.reap();
+    }
+
+    private void resetQuota() {
+        jdbc.sql("DELETE FROM job_artifact_disk_charge").update();
+        jdbc.sql("UPDATE job_artifact_disk_quota SET initialized = FALSE, used_bytes = 0 WHERE singleton").update();
+    }
+
+    private long chargedBytes() {
+        return jdbc.sql("SELECT used_bytes FROM job_artifact_disk_quota WHERE singleton").query(Long.class).single();
     }
 
     @Test void uploadsOverGrpcAndDownloadsOnlyPublishedRunScopedBytesAfterRestart() throws Exception {
@@ -104,19 +117,110 @@ class JobArtifactIntegrationTest {
     }
 
     @Test void enforcesGlobalCapacityAndRecoversAnUncommittedTail() throws Exception {
-        store.put(job,"runner","instance",0,new byte[8],false);
-        java.nio.file.Files.write(directory.resolve(job+".tar"),new byte[]{99},java.nio.file.StandardOpenOption.APPEND);
+        store.put(job, "runner", "instance", 0, new byte[6], false);
+        var other = addRunnerJob(2);
+        store.put(other, "runner", "instance", 0, new byte[4], false);
+        assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> failAfterReservation().put(job, "runner", "instance", 6, new byte[2], false));
+        assertEquals(8, Files.size(directory.resolve(job+".tar")));
+        assertEquals(12, chargedBytes());
+
+        var restarted = new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+        assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(StatusRuntimeException.class,
+                () -> restarted.put(other, "runner", "instance", 4, new byte[1], false)).getStatus().getCode());
+        restarted.reap();
+        assertEquals(6, Files.size(directory.resolve(job+".tar")));
+        assertEquals(10, chargedBytes());
+        restarted.put(other, "runner", "instance", 4, new byte[2], false);
+        assertEquals(12, chargedBytes());
+    }
+
+    @Test void chargesAFirstChunkOrphanUntilReaperRemovesIt() throws Exception {
+        assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> failAfterReservation().put(job, "runner", "instance", 0, new byte[8], false));
+        assertEquals(8, Files.size(directory.resolve(job+".tar")));
+        assertEquals(0L, jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id = :job")
+                .param("job", job).query(Long.class).single());
+        assertEquals(8, chargedBytes());
+        var other = addRunnerJob(2);
+        assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(StatusRuntimeException.class,
+                () -> store.put(other, "runner", "instance", 0, new byte[5], false)).getStatus().getCode());
         store.reap();
-        assertEquals(8,java.nio.file.Files.size(directory.resolve(job+".tar")));
-        var other=UUID.randomUUID();
-        jdbc.sql("INSERT INTO job(id,pipeline_run_id,step_name,step_position,repository_location,revision,command_json,working_directory,status,created_at,queued_at,runner_id,runner_instance_id,step_dependencies) VALUES (:id,:run,'other',2,'https://example.test/repo','abc','[\"true\"]','.', 'QUEUED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'runner','instance','[]')")
-                .param("id",other).param("run",run).update();
-        store.put(other,"runner","instance",0,new byte[3],false);
-        java.nio.file.Files.write(directory.resolve(job+".tar"),new byte[2],java.nio.file.StandardOpenOption.APPEND);
-        assertEquals(Status.Code.RESOURCE_EXHAUSTED,assertThrows(StatusRuntimeException.class,()->store.put(other,"runner","instance",3,new byte[]{1},false)).getStatus().getCode());
+        assertFalse(Files.exists(directory.resolve(job+".tar")));
+        assertEquals(0, chargedBytes());
+        store.put(other, "runner", "instance", 0, new byte[5], false);
+    }
+
+    @Test void blocksUploadsUntilUpgradeInventoryAndKeepsBusyOrphansCharged() throws Exception {
+        var other = addRunnerJob(2);
+        var orphan = Files.write(directory.resolve(job+".tar"), new byte[8]).toRealPath();
+        resetQuota();
+        assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                () -> store.put(other, "runner", "instance", 0, new byte[5], false)).getStatus().getCode());
+        try (var active = ArtifactReadLeases.open(orphan)) {
+            store.reap();
+            assertEquals(8, chargedBytes());
+            assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(StatusRuntimeException.class,
+                    () -> store.put(other, "runner", "instance", 0, new byte[5], false)).getStatus().getCode());
+        }
         store.reap();
-        store.put(other,"runner","instance",3,new byte[]{1},false);
-        assertEquals(Status.Code.RESOURCE_EXHAUSTED,assertThrows(StatusRuntimeException.class,()->store.put(other,"runner","instance",4,new byte[]{1},false)).getStatus().getCode());
+        assertEquals(0, chargedBytes());
+        assertFalse(Files.exists(orphan));
+    }
+
+    private JobArtifactStore failAfterReservation() throws Exception {
+        var failingTransactions = mock(PlatformTransactionManager.class);
+        when(failingTransactions.getTransaction(any())).thenAnswer(call -> transactions.getTransaction(call.getArgument(0)));
+        var commits = new AtomicInteger();
+        doAnswer(call -> {
+            if (commits.incrementAndGet() == 1) {
+                transactions.commit(call.getArgument(0)); // Keep the real durable inner reservation.
+            } else {
+                transactions.rollback(call.getArgument(0));
+                throw new org.springframework.transaction.TransactionSystemException("simulated append commit failure");
+            }
+            return null;
+        }).when(failingTransactions).commit(any());
+        doAnswer(call -> {
+            transactions.rollback(call.getArgument(0));
+            return null;
+        }).when(failingTransactions).rollback(any());
+        return new JobArtifactStore(jdbc,failingTransactions,directory.toString(),8,12,604800);
+    }
+
+    @Test void returnsServiceUnavailableWithoutWaitingForArtifactAccountingLock() throws Exception {
+        store.put(job, "runner", "instance", 0, new byte[]{1}, false);
+        store.put(job, "runner", "instance", 1, new byte[0], true);
+        var properties = new ServerProperties();
+        var ssl = new Ssl();
+        ssl.setEnabled(true);
+        properties.setSsl(ssl);
+        properties.setForwardHeadersStrategy(ServerProperties.ForwardHeadersStrategy.NONE);
+        String token = "test-artifact-read-token-000000000001";
+        var mvc = MockMvcBuilders.standaloneSetup(
+                new JobArtifactReadController(store,new JobLogReadProperties(token),properties)).build();
+        String path = "/api/v1/pipeline-runs/"+run+"/jobs/"+job+"/artifacts";
+        var locked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var writer = workers.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+                jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
+                locked.countDown();
+                try { assertTrue(release.await(10, TimeUnit.SECONDS)); }
+                catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+            }));
+            try {
+                assertTrue(locked.await(5, TimeUnit.SECONDS));
+                workers.submit(() -> mvc.perform(get(path).secure(true).header("Authorization", "Bearer "+token))
+                        .andExpect(status().isServiceUnavailable()).andExpect(header().string("Retry-After", "1")))
+                        .get(5, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+            writer.get(5, TimeUnit.SECONDS);
+        }
+        mvc.perform(get(path).secure(true).header("Authorization", "Bearer "+token))
+                .andExpect(status().isOk());
     }
 
     @Test void concurrentFirstChunksLeaveReconciliationToTheReaper() throws Exception {
@@ -184,12 +288,14 @@ class JobArtifactIntegrationTest {
             jdbc.sql("UPDATE job_artifact SET expires_at=CURRENT_TIMESTAMP-INTERVAL '1 second' WHERE job_id=:id").param("id",job).update();
             otherReplica.reap();
             assertEquals(8,java.nio.file.Files.size(directory.resolve(job+".tar")));
+            assertEquals(8, chargedBytes());
             first.close();
             otherReplica.reap();
             assertTrue(java.nio.file.Files.exists(directory.resolve(job+".tar")));
         } finally { first.close(); second.close(); }
         otherReplica.reap();
         assertFalse(java.nio.file.Files.exists(directory.resolve(job+".tar")));
+        assertEquals(0, chargedBytes());
     }
 
     @Test void releasesTheDownloadLeaseWhenCommitFails() throws Exception {
