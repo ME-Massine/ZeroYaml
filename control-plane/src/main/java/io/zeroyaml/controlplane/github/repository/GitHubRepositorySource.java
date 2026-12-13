@@ -220,7 +220,7 @@ class GitHubRepositorySource implements RepositorySource {
 	}
 
 	/** Collects the body and fails, cancelling the stream, once it exceeds {@code limit} bytes. */
-	private static final class LimitedBodySubscriber implements BodySubscriber<byte[]> {
+	static final class LimitedBodySubscriber implements BodySubscriber<byte[]> {
 
 		private final BodySubscriber<byte[]> delegate = BodySubscribers.ofByteArray();
 		private final long limit;
