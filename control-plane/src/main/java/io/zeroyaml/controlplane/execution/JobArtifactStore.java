@@ -8,6 +8,7 @@ import java.nio.file.LinkOption;
 import java.io.RandomAccessFile;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -21,9 +22,7 @@ import io.grpc.Status;
  * Incomplete uploads expire too; neither retries nor downloads extend retention.
  */
 @Component
-@org.springframework.scheduling.annotation.EnableScheduling
 class JobArtifactStore {
-    private final java.util.Map<UUID, ReaderLease> readers = new java.util.HashMap<>();
     private final JdbcClient jdbc;
     private final TransactionTemplate transaction;
     private final Path root;
@@ -38,19 +37,20 @@ class JobArtifactStore {
             @Value("${zeroyaml.artifacts.retention-seconds:604800}") long retentionSeconds) throws IOException {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(transactions);
-        this.root = directory.isBlank() ? null : Path.of(directory).toAbsolutePath().normalize();
+        var configuredRoot = directory.isBlank() ? null : Path.of(directory).toAbsolutePath().normalize();
         this.maxJob = maxJob;
         this.maxTotal = maxTotal;
         this.retentionSeconds = retentionSeconds;
         if (maxJob < 1 || maxTotal < maxJob || retentionSeconds < 1) {
             throw new IllegalStateException("Artifact limits must be positive; total must cover one Job");
         }
-        if (root != null) {
-            Files.createDirectories(root);
-            if (Files.isSymbolicLink(root) || !Files.isWritable(root)) {
+        if (configuredRoot != null) {
+            Files.createDirectories(configuredRoot);
+            if (Files.isSymbolicLink(configuredRoot) || !Files.isWritable(configuredRoot)) {
                 throw new IllegalStateException("Artifact directory must be a writable private directory");
             }
         }
+        this.root = configuredRoot == null ? null : configuredRoot.toRealPath();
     }
 
     boolean enabled() { return root != null; }
@@ -109,43 +109,31 @@ class JobArtifactStore {
 
     InputStream open(long run, UUID job) {
         if (!enabled()) { return null; }
-        return transaction.execute(tx -> {
-            lock();
-            expire();
-            var found = jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
-                    .param("id",job).param("run",run).query(Long.class).single();
-            if (found == 0) { return null; }
-            try {
-                synchronized (readers) {
-                    var lease = readers.get(job);
-                    if (lease == null) {
-                        var channel = java.nio.channels.FileChannel.open(path(job), java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
-                        try { lease = new ReaderLease(channel, channel.lock(0, Long.MAX_VALUE, true)); }
-                        catch (IOException | RuntimeException failure) { channel.close(); throw failure; }
-                        readers.put(job, lease);
-                    }
-                    InputStream stream;
-                    try { stream = Files.newInputStream(path(job), LinkOption.NOFOLLOW_LINKS); }
-                    catch (IOException failure) { if (lease.count == 0) { readers.remove(job); lease.channel.close(); } throw failure; }
-                    lease.count++;
-                    return new java.io.FilterInputStream(stream) {
-                        private boolean closed;
-                        @Override public void close() throws IOException {
-                            synchronized (readers) {
-                                if (closed) { return; }
-                                closed = true;
-                                try { super.close(); }
-                                finally {
-                                    var current = readers.get(job);
-                                    if (--current.count == 0) { readers.remove(job); current.channel.close(); }
-                                }
-                            }
-                        }
-                    };
+        var opened = new AtomicReference<InputStream>();
+        try {
+            return transaction.execute(tx -> {
+                lock();
+                expire();
+                var found = jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
+                        .param("id",job).param("run",run).query(Long.class).single();
+                if (found == 0) { return null; }
+                try {
+                    var stream = ArtifactReadLeases.open(path(job));
+                    opened.set(stream);
+                    return stream;
+                } catch (IOException exception) {
+                    throw Status.INTERNAL.withDescription("Artifact storage unavailable").asRuntimeException();
                 }
+            });
+        } catch (RuntimeException | Error failure) {
+            // The controller cannot close a stream it never received if commit fails.
+            var stream = opened.get();
+            if (stream != null) {
+                try { stream.close(); }
+                catch (IOException closeFailure) { failure.addSuppressed(closeFailure); }
             }
-            catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact storage unavailable").asRuntimeException(); }
-        });
+            throw failure;
+        }
     }
 
     private void lock() {
@@ -153,7 +141,6 @@ class JobArtifactStore {
     }
 
     /** Periodic reclamation also runs when no uploads or downloads arrive. */
-    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60000)
     void reap() {
         if (enabled()) { transaction.executeWithoutResult(tx -> { lock(); expire(); }); }
     }
@@ -165,45 +152,22 @@ class JobArtifactStore {
                 UUID id;
                 try { id = UUID.fromString(file.getFileName().toString().replace(".tar", "")); }
                 catch (IllegalArgumentException ignored) { continue; }
-                var sizes = jdbc.sql("SELECT size_bytes FROM job_artifact WHERE job_id=:id")
-                        .param("id",id).query(Long.class).optional();
-                if (sizes.isEmpty()) { deleteIdle(id); }
-                else if (!Files.isSymbolicLink(file) && Files.size(file)>sizes.get()) {
-                    try (var data = new RandomAccessFile(file.toFile(), "rw")) { data.setLength(sizes.get()); }
+                var stored = jdbc.sql("SELECT size_bytes, complete FROM job_artifact WHERE job_id=:id")
+                        .param("id",id).query((rs,n) -> new Upload(rs.getLong(1), rs.getBoolean(2))).optional();
+                if (stored.isEmpty()) { ArtifactReadLeases.deleteIdle(file); }
+                // Only staged uploads can have uncommitted bytes. Never open a second
+                // descriptor for a published archive that this JVM could be serving.
+                else if (!stored.get().complete() && !Files.isSymbolicLink(file) && Files.size(file) > stored.get().size()) {
+                    try (var data = new RandomAccessFile(file.toFile(), "rw")) { data.setLength(stored.get().size()); }
                 }
             }
         } catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact recovery unavailable").asRuntimeException(); }
         var expired = jdbc.sql("SELECT job_id FROM job_artifact WHERE expires_at<=CURRENT_TIMESTAMP OR (complete=false AND last_activity_at<CURRENT_TIMESTAMP-INTERVAL '5 minutes')")
                 .query(UUID.class).list();
         for (var id : expired) {
-            try { if (!deleteIdle(id)) { continue; } }
+            try { if (!ArtifactReadLeases.deleteIdle(path(id))) { continue; } }
             catch (IOException exception) { throw Status.INTERNAL.withDescription("Artifact cleanup unavailable").asRuntimeException(); }
             jdbc.sql("DELETE FROM job_artifact WHERE job_id=:id").param("id",id).update();
-        }
-    }
-
-    // Advisory shared file locks work across replicas sharing the artifact volume.
-    // Leave both file and row charged until the last stream releases its lock.
-    private boolean deleteIdle(UUID id) throws IOException {
-        synchronized (readers) {
-            if (readers.containsKey(id)) { return false; }
-            if (!Files.exists(path(id), LinkOption.NOFOLLOW_LINKS)) { return true; }
-            try (var channel = java.nio.channels.FileChannel.open(path(id), java.nio.file.StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                try (var lease = channel.tryLock()) { if (lease == null) { return false; } }
-                catch (java.nio.channels.OverlappingFileLockException busy) { return false; }
-            }
-            // The PostgreSQL accounting lock prevents a concurrent new reader.
-            Files.deleteIfExists(path(id));
-            return true;
-        }
-    }
-
-    private static final class ReaderLease {
-        final java.nio.channels.FileChannel channel;
-        final java.nio.channels.FileLock lock;
-        int count;
-        ReaderLease(java.nio.channels.FileChannel channel, java.nio.channels.FileLock lock) {
-            this.channel = channel; this.lock = lock;
         }
     }
 

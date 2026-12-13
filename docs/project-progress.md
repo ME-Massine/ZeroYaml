@@ -205,8 +205,10 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   filesystem bundles with PostgreSQL metadata (V8), retention and size quotas,
   and authenticated HTTPS downloads scoped to a run and Job. This work is not
   merged or released, and #178 remains open pending review and human merge.
-  See [Job artifacts](architecture/job-artifacts.md).
-  Local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
+  See [Job artifacts](architecture/job-artifacts.md). PR #299 follow-up isolates
+  sweeps from pipeline scheduling, retries only pre-write upload contention,
+  and retains the archive lease through the final reader and failed commits.
+  Initial local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
   reported 661 tests, zero failures/errors, and three opt-in skips; Runner
   `go test ./...`, `go vet ./...`, and the opt-in real-Docker artifact capture
   regression passed. The working-tree Maven attempt hit the previously documented

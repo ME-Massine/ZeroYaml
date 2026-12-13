@@ -48,13 +48,16 @@ Collection is bounded by two minutes and the remaining execution deadline. It is
 skipped after timeout, cancellation, checkout failure, or Runner shutdown. Missing
 directories, oversize output, or delivery failures produce a safe warning and
 preserve the original command outcome. Cleanup always follows collection. No
-automatic retry occurs, and a failed upload never becomes downloadable.
+automatic retry occurs after a write or an ambiguous failure; a failed upload
+never becomes downloadable. The Runner makes a bounded retry of the same chunk
+only when the server explicitly rejects it before writing due to contention.
 
 `JobArtifactService.PutArtifact` in `artifact.proto` accepts sequential chunks at
 an exact byte offset and a separate empty completion marker. The assignment must
 match a queued or running Job that belongs to a run. Offset gaps, replays, and
 writes to complete bundles fail with `FAILED_PRECONDITION`; attribution failures
-return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Old servers return
+return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Temporary worker
+contention returns `ABORTED` before any write. Old servers return
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 
@@ -65,10 +68,13 @@ happen before terminal status reporting. Expiry never extends on reads or writes
 Both staged and published bundles count toward quotas, with at most 1024 bundles.
 There is no eviction of unexpired output to make room for another Job.
 
-Expiry is checked on admission/download and every minute. A download already
-opened may finish after expiry. On filesystems that prohibit deleting open files,
-reclamation is retried by subsequent cleanup cycles; capacity remains reserved
-until deletion succeeds. Metadata and files survive service restart. Filesystem
+Expiry is checked on admission/download, with a periodic sweep requested every
+minute on a dedicated single worker without a queue. Artifact I/O cannot block
+the pipeline scheduler. An open download may finish after expiry. All readers
+in one process read from the same locked descriptor using independent offsets.
+Busy archives remain charged while the sweep continues and are retried on a
+later sweep. If a download's database transaction fails, its reader is released
+before returning an error. Metadata and files survive service restart. Filesystem
 loss cannot be repaired from metadata. Rollback of V8 requires disabling capture,
 backing up bundles and database together, and restoring a pre-V8 database backup;
 do not edit Flyway history in place.

@@ -1,6 +1,7 @@
 package io.zeroyaml.controlplane.execution;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import java.nio.file.Path;
@@ -138,6 +139,28 @@ class JobArtifactIntegrationTest {
         } finally { first.close(); second.close(); }
         otherReplica.reap();
         assertFalse(java.nio.file.Files.exists(directory.resolve(job+".tar")));
+    }
+
+    @Test void releasesTheDownloadLeaseWhenCommitFails() throws Exception {
+        store.put(job,"runner","instance",0,new byte[]{1},false);
+        store.put(job,"runner","instance",1,new byte[0],true);
+
+        var failingTransactions = mock(PlatformTransactionManager.class);
+        when(failingTransactions.getTransaction(any())).thenAnswer(call -> transactions.getTransaction(call.getArgument(0)));
+        var commitFailure = new org.springframework.transaction.TransactionSystemException("simulated commit failure");
+        doAnswer(call -> {
+            transactions.rollback(call.getArgument(0));
+            throw commitFailure;
+        }).when(failingTransactions).commit(any());
+        var reader = new JobArtifactStore(jdbc,failingTransactions,directory.toString(),8,12,604800);
+        assertSame(commitFailure, assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> reader.open(run,job)));
+
+        jdbc.sql("UPDATE job_artifact SET expires_at=CURRENT_TIMESTAMP-INTERVAL '1 second' WHERE job_id=:id")
+                .param("id",job).update();
+        store.reap();
+        assertFalse(java.nio.file.Files.exists(directory.resolve(job+".tar")));
+        assertNull(store.open(run,job));
     }
 
     @Test void expiresPublishedAndIncompleteBundlesWithoutDownloadsExtendingRetention() throws Exception {

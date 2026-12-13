@@ -34,7 +34,7 @@ class JobArtifactAdmissionTest {
             assertTrue(entered.await(5,TimeUnit.SECONDS));
             var busy = new Reply();
             context.run(() -> service.putArtifact(request,busy));
-            assertEquals(Status.Code.RESOURCE_EXHAUSTED,Status.fromThrowable(busy.error.get()).getCode());
+            assertEquals(Status.Code.ABORTED,Status.fromThrowable(busy.error.get()).getCode());
             verify(store,times(1)).put(any(),anyString(),anyString(),anyLong(),any(),anyBoolean());
         } finally { release.countDown(); worker.join(5000); }
         assertFalse(worker.isAlive());
