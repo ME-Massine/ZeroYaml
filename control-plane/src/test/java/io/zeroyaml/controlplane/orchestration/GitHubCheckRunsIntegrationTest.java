@@ -14,7 +14,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.net.URI;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -31,9 +34,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.boot.jdbc.test.autoconfigure.JdbcTest;
 import org.springframework.boot.testcontainers.context.ImportTestcontainers;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import io.zeroyaml.controlplane.PostgresTestContainer;
@@ -46,8 +51,6 @@ import io.zeroyaml.controlplane.domain.pipeline.PipelineStep;
 import io.zeroyaml.controlplane.domain.repository.BranchName;
 import io.zeroyaml.controlplane.domain.repository.CommitSha;
 import io.zeroyaml.controlplane.domain.repository.RepositoryIdentity;
-import io.zeroyaml.controlplane.github.repository.GitHubChecksClient;
-import io.zeroyaml.controlplane.github.repository.GitHubChecksClient.PublicationException;
 import io.zeroyaml.controlplane.orchestration.GitHubCheckRuns.PreflightOutcome;
 
 @JdbcTest
@@ -68,8 +71,9 @@ class GitHubCheckRunsIntegrationTest {
 
 	@Autowired private JdbcClient jdbc;
 	@Autowired private TransactionTemplate transactions;
-	private final GitHubChecksClient client = mock(GitHubChecksClient.class);
+	private final CheckPublisher client = mock(CheckPublisher.class);
 	private final PipelineRunLifecycle lifecycle = mock(PipelineRunLifecycle.class);
+	private final Clock clock = mock(Clock.class);
 	private GitHubCheckRuns checks;
 
 	@BeforeEach
@@ -79,10 +83,11 @@ class GitHubCheckRunsIntegrationTest {
 		jdbc.sql("DELETE FROM pipeline_run").update();
 		var store = new PipelineRunStore(jdbc, transactions);
 		when(lifecycle.summary(anyLong())).thenAnswer(call -> store.summary(call.getArgument(0), Instant.now()));
+		when(clock.instant()).thenReturn(Instant.EPOCH);
 		when(client.enabled()).thenReturn(true);
 		when(client.findOrCreate(eq(REPOSITORY), eq(REVISION.value()), any(UUID.class), anyString())).thenReturn(REMOTE_ID);
 		when(client.detailsUrl(anyString())).thenAnswer(call -> DETAILS + call.getArgument(0));
-		checks = new GitHubCheckRuns(jdbc, transactions, lifecycle, client);
+		checks = new GitHubCheckRuns(jdbc, lifecycle, client, clock);
 	}
 
 	@ParameterizedTest
@@ -95,7 +100,7 @@ class GitHubCheckRunsIntegrationTest {
 		jdbc.sql("UPDATE pipeline_run SET status = 'RUNNING' WHERE id = :id").param("id", run).update();
 
 		// A restarted publisher reads the same committed mapping, even when the trigger is redelivered.
-		checks = new GitHubCheckRuns(jdbc, transactions, lifecycle, client);
+		checks = new GitHubCheckRuns(jdbc, lifecycle, client, clock);
 		assertEquals(check, checks.record(PUSH));
 		checks.link(check, PLAN);
 		checks.publishBatch();
@@ -152,7 +157,82 @@ class GitHubCheckRunsIntegrationTest {
 		checks.publishBatch();
 
 		verify(client, times(1)).findOrCreate(eq(REPOSITORY), eq(REVISION.value()), eq(check), anyString());
-		assertEquals(List.of("failure", "success"), updates(2).stream().map(update -> update.get("conclusion")).toList());
+		var updates = updates(3);
+		assertEquals(Arrays.asList("failure", null, "success"), updates.stream().map(update -> update.get("conclusion")).toList());
+		assertEquals("queued", updates.get(1).get("status"));
+		assertEquals(DETAILS + "/api/v1/pipeline-runs/" + run, updates.get(1).get("details_url"));
+	}
+
+	@Test
+	void linksAPendingRunFromAnAlreadyQueuedCheck() {
+		checks.link(checks.record(PUSH), PLAN);
+		checks.publishBatch();
+		var run = insertRun();
+
+		checks.publishBatch();
+		checks.publishBatch();
+
+		var update = updates(1).getFirst();
+		assertEquals("queued", update.get("status"));
+		assertEquals(DETAILS + "/api/v1/pipeline-runs/" + run, update.get("details_url"));
+	}
+
+	@Test
+	void retriesALostPlanLinkSoTheRunResultStillReachesTheCheck() {
+		var check = checks.record(PUSH);
+		var unstable = mock(JdbcClient.class);
+		when(unstable.sql(anyString())).thenThrow(new TransientDataAccessResourceException("connection lost"))
+				.thenAnswer(call -> jdbc.sql(call.getArgument(0)));
+		checks = new GitHubCheckRuns(unstable, lifecycle, client, clock);
+
+		checks.link(check, PLAN);
+		var run = insertRun();
+		jdbc.sql("UPDATE pipeline_run SET status = 'SUCCEEDED', completed_at = CURRENT_TIMESTAMP WHERE id = :id")
+				.param("id", run).update();
+		checks.publishBatch();
+
+		assertEquals("success", updates(1).getFirst().get("conclusion"));
+	}
+
+	@Test
+	void retriesALostFinalOutcomeAfterTheEarlierPlanLink() {
+		var check = checks.record(PUSH);
+		var unstable = mock(JdbcClient.class);
+		var lost = new TransientDataAccessResourceException("connection lost");
+		when(unstable.sql(anyString())).thenThrow(lost, lost).thenAnswer(call -> jdbc.sql(call.getArgument(0)));
+		checks = new GitHubCheckRuns(unstable, lifecycle, client, clock);
+
+		checks.link(check, PLAN);
+		checks.finishPreflight(check, PreflightOutcome.INTERNAL_ERROR);
+		checks.publishBatch();
+
+		var update = updates(1).getFirst();
+		assertEquals("failure", update.get("conclusion"));
+		assertTrue(((Map<?, ?>) update.get("output")).get("summary").toString().contains("internal error"));
+	}
+
+	@Test
+	void pausesEveryCheckAfterARateLimitWithoutSpendingTheRetryBudget() {
+		checks.record(PUSH);
+		checks.record(push("delivery-2"));
+		when(client.findOrCreate(eq(REPOSITORY), eq(REVISION.value()), any(UUID.class), anyString()))
+				.thenThrow(new CheckPublicationException("rate limited", Duration.ofMinutes(10), true)).thenReturn(REMOTE_ID);
+
+		checks.publishBatch();
+		when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(599));
+		checks.publishBatch();
+
+		verify(client, times(1)).findOrCreate(eq(REPOSITORY), eq(REVISION.value()), any(UUID.class), anyString());
+		assertEquals(0, jdbc.sql("SELECT SUM(publication_failures) FROM github_check_run").query(Integer.class).single());
+		assertEquals(1, jdbc.sql("""
+				SELECT COUNT(*) FROM github_check_run
+				WHERE next_attempt_at > CURRENT_TIMESTAMP + INTERVAL '9 minutes'
+				""").query(Integer.class).single());
+
+		jdbc.sql("UPDATE github_check_run SET next_attempt_at = CURRENT_TIMESTAMP").update();
+		when(clock.instant()).thenReturn(Instant.EPOCH.plusSeconds(600));
+		checks.publishBatch();
+		verify(client, times(3)).findOrCreate(eq(REPOSITORY), eq(REVISION.value()), any(UUID.class), anyString());
 	}
 
 	@Test
@@ -161,6 +241,7 @@ class GitHubCheckRunsIntegrationTest {
 		var entered = new CountDownLatch(1);
 		var release = new CountDownLatch(1);
 		when(client.findOrCreate(eq(REPOSITORY), eq(REVISION.value()), eq(check), anyString())).thenAnswer(call -> {
+			assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
 			entered.countDown();
 			assertTrue(release.await(5, TimeUnit.SECONDS));
 			return REMOTE_ID;
@@ -170,7 +251,7 @@ class GitHubCheckRunsIntegrationTest {
 			var publication = executor.submit(checks::publishBatch);
 			try {
 				assertTrue(entered.await(5, TimeUnit.SECONDS));
-				new GitHubCheckRuns(jdbc, transactions, lifecycle, client).publishBatch();
+				new GitHubCheckRuns(jdbc, lifecycle, client, clock).publishBatch();
 				checks.link(check, PLAN);
 				assertEquals(PLAN.id().value(), jdbc.sql("SELECT pipeline_id FROM github_check_run WHERE id = :id")
 						.param("id", check).query(UUID.class).single());
@@ -186,8 +267,7 @@ class GitHubCheckRunsIntegrationTest {
 	void stopsAfterTheRetryBudgetAndResumesWhenTheDeliveryIsRepeated() {
 		var check = checks.record(PUSH);
 		jdbc.sql("UPDATE github_check_run SET publication_failures = 7 WHERE id = :id").param("id", check).update();
-		var failure = mock(PublicationException.class);
-		when(failure.retrySeconds()).thenReturn(60L);
+		var failure = new CheckPublicationException("unavailable");
 		when(client.findOrCreate(eq(REPOSITORY), eq(REVISION.value()), eq(check), anyString()))
 				.thenThrow(failure).thenReturn(REMOTE_ID);
 

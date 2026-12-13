@@ -122,6 +122,46 @@ class PipelineOrchestratorTest {
 	}
 
 	@Test
+	void finishesTheCheckWhenRecordingJobsFailsUnexpectedly() {
+		connect(true);
+		source.paths = Set.of("pom.xml");
+		var failing = mock(JobStore.class);
+		when(failing.findPipelineStepStatuses(any(), any())).thenThrow(new IllegalStateException("database timeout"));
+		var failed = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
+				ExecutionTestSupport.jobCreation(failing, clock), progression(jobs, selector, runner, clock),
+				checks, worker, clock);
+		var push = push("delivery-1");
+		var check = UUID.randomUUID();
+		when(checks.record(push)).thenReturn(check);
+
+		failed.handle(push);
+
+		verify(checks).finishPreflight(check, PreflightOutcome.INTERNAL_ERROR);
+		assertTrue(runner.dispatched.isEmpty());
+	}
+
+	@Test
+	void finishesTheCheckWhenTheConnectionIsLostBeforeARateLimitRetry() {
+		connect(true);
+		source.rateLimited = true;
+		var retryClock = mock(Clock.class);
+		when(retryClock.instant()).thenReturn(NOW);
+		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
+				ExecutionTestSupport.jobCreation(jobs, clock), progression(jobs, selector, runner, clock),
+				checks, worker, retryClock);
+		var push = push("delivery-rate");
+		var check = UUID.randomUUID();
+		when(checks.record(push)).thenReturn(check);
+		retrying.handle(push);
+
+		connections.clear();
+		when(retryClock.instant()).thenReturn(NOW.plusSeconds(60));
+		retrying.retryQueued();
+
+		verify(checks).finishPreflight(check, PreflightOutcome.INSPECTION_FAILED);
+	}
+
+	@Test
 	void runsBuildThenTestOnTheAssignedRunnerAndRecordsSuccess() {
 		connect(true);
 		source.paths = Set.of("pom.xml", "mvnw", "README.md");

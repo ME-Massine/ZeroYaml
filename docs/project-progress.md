@@ -202,7 +202,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 ## In progress
 
-- The local implementation for #177 publishes the lifecycle of accepted GitHub branch pushes through an optional GitHub App. It keeps the check ID across redelivery and links failures to the protected run and Job log endpoints. The change is pending review and merge. See [GitHub check runs](./architecture/github-check-runs.md).
+- The local implementation for #177 publishes the lifecycle of accepted GitHub branch pushes through an optional GitHub App. It keeps the check ID across redelivery and links failures to the protected run and Job log endpoints. Unexpected start failures end the check, lost plan links are retried, and a GitHub rate limit pauses all publication. The migration is V8, the next free version on `main`; #297 and #299 also use V8, so whichever pull requests merge later must renumber. The change is pending review and merge. See [GitHub check runs](./architecture/github-check-runs.md).
 - Phase 4 issues #176 and #178 have open pull requests (#297 and #299).
 
 ## Roadmap

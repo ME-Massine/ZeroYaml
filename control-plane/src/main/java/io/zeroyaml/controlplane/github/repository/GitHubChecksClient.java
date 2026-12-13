@@ -21,13 +21,15 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import io.zeroyaml.controlplane.domain.repository.RepositoryIdentity;
+import io.zeroyaml.controlplane.orchestration.CheckPublicationException;
+import io.zeroyaml.controlplane.orchestration.CheckPublisher;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Writes check runs using a rotated GitHub App installation token. */
 @Component
-public class GitHubChecksClient {
+class GitHubChecksClient implements CheckPublisher {
 
 	private static final String CHECK_NAME = "ZeroYAML";
 	private static final int PAGE_SIZE = 30;
@@ -45,22 +47,26 @@ public class GitHubChecksClient {
 
 	GitHubChecksClient(GitHubRepositoryProperties repositoryProperties, JsonMapper json,
 			@Value("${ZEROYAML_GITHUB_CHECKS_TOKEN_FILE:}") String tokenFile,
-			@Value("${ZEROYAML_GITHUB_CHECKS_APP_ID:0}") long appId,
+			@Value("${ZEROYAML_GITHUB_CHECKS_APP_ID:}") String appId,
 			@Value("${ZEROYAML_GITHUB_CHECKS_DETAILS_BASE_URL:}") String detailsBase) {
 		this.json = json;
-		this.appId = appId;
+		try {
+			this.appId = appId.isBlank() ? 0 : Long.parseLong(appId.strip());
+		} catch (NumberFormatException ex) {
+			throw invalidConfiguration();
+		}
 		this.apiBase = repositoryProperties.getApiBaseUrl().replaceAll("/+$", "");
 		this.timeout = repositoryProperties.getApiTimeout();
 		this.tokenFile = tokenFile.isBlank() ? null : Path.of(tokenFile);
 		this.detailsBase = detailsBase.replaceAll("/+$", "");
-		if (enabled() || appId != 0 || !detailsBase.isBlank()) {
+		if (enabled() || this.appId != 0 || !detailsBase.isBlank()) {
 			URI details;
 			try {
 				details = URI.create(detailsBase);
 			} catch (IllegalArgumentException ex) {
 				throw invalidConfiguration();
 			}
-			if (!enabled() || appId <= 0 || !"https".equalsIgnoreCase(details.getScheme())
+			if (!enabled() || this.appId <= 0 || !"https".equalsIgnoreCase(details.getScheme())
 					|| details.getHost() == null || details.getRawUserInfo() != null
 					|| details.getRawQuery() != null || details.getRawFragment() != null) {
 				throw invalidConfiguration();
@@ -70,17 +76,19 @@ public class GitHubChecksClient {
 		http = HttpClient.newBuilder().connectTimeout(timeout).followRedirects(HttpClient.Redirect.NEVER).build();
 	}
 
-	/** Check publication is opt-in. */
+	@Override
 	public boolean enabled() {
 		return tokenFile != null;
 	}
 
 	/** Uses the configured HTTPS host for protected run and log endpoints. */
+	@Override
 	public String detailsUrl(String path) {
 		return detailsBase + path;
 	}
 
 	/** Recovers an earlier create before submitting a new check to GitHub. */
+	@Override
 	public long findOrCreate(RepositoryIdentity repository, String revision, UUID identity, String pendingSummary) {
 		var externalId = "zeroyaml:" + identity;
 		var deadline = System.nanoTime() + timeout.toNanos();
@@ -91,7 +99,7 @@ public class GitHubChecksClient {
 			var response = send("GET", list + page, Map.of(), 200, deadline);
 			var checks = response.path("check_runs");
 			if (!checks.isArray()) {
-				throw new PublicationException("GitHub did not return a check run list");
+				throw new CheckPublicationException("GitHub did not return a check run list");
 			}
 			for (var check : checks) {
 				if (externalId.equals(check.path("external_id").asString(""))) {
@@ -104,10 +112,11 @@ public class GitHubChecksClient {
 				return checkId(send("POST", repo + "/check-runs", body, 201, deadline));
 			}
 		}
-		throw new PublicationException("GitHub check run search exceeded its page limit");
+		throw new CheckPublicationException("GitHub check run search exceeded its page limit");
 	}
 
 	/** Updates the same remote check as the durable pipeline progresses. */
+	@Override
 	public void update(RepositoryIdentity repository, long id, Map<String, ?> body) {
 		send("PATCH", repositoryUrl(repository) + "/check-runs/" + id, body, 200,
 				System.nanoTime() + timeout.toNanos());
@@ -120,7 +129,7 @@ public class GitHubChecksClient {
 	private static long checkId(JsonNode check) {
 		var id = check.path("id").asLong(0);
 		if (id <= 0) {
-			throw new PublicationException("GitHub returned an invalid check run ID");
+			throw new CheckPublicationException("GitHub returned an invalid check run ID");
 		}
 		return id;
 	}
@@ -128,7 +137,7 @@ public class GitHubChecksClient {
 	private JsonNode send(String method, String url, Map<String, ?> body, int expected, long deadline) {
 		var remaining = Duration.ofNanos(deadline - System.nanoTime());
 		if (remaining.isNegative() || remaining.isZero()) {
-			throw new PublicationException("GitHub check request timed out");
+			throw new CheckPublicationException("GitHub check request timed out");
 		}
 		var request = HttpRequest.newBuilder(URI.create(url)).timeout(remaining)
 				.header("Authorization", "Bearer " + token())
@@ -145,21 +154,22 @@ public class GitHubChecksClient {
 		try {
 			var response = exchange.get(remaining.toNanos(), TimeUnit.NANOSECONDS);
 			if (response.statusCode() != expected) {
-				throw new PublicationException("GitHub check request returned HTTP " + response.statusCode(),
-						retrySeconds(response.headers().firstValue("Retry-After").orElse(""),
+				throw new CheckPublicationException("GitHub check request returned HTTP " + response.statusCode(),
+						Duration.ofSeconds(retrySeconds(response.headers().firstValue("Retry-After").orElse(""),
 								response.headers().firstValue("X-RateLimit-Reset").orElse(""),
-								response.headers().firstValue("X-RateLimit-Remaining").orElse("")));
+								response.headers().firstValue("X-RateLimit-Remaining").orElse(""))),
+						GitHubRepositorySource.rateLimited(response));
 			}
 			return method.equals("PATCH") ? null : json.readTree(response.body());
 		} catch (InterruptedException ex) {
 			exchange.cancel(true);
 			Thread.currentThread().interrupt();
-			throw new PublicationException("GitHub check request was interrupted");
+			throw new CheckPublicationException("GitHub check request was interrupted");
 		} catch (TimeoutException ex) {
 			exchange.cancel(true);
-			throw new PublicationException("GitHub check request timed out");
+			throw new CheckPublicationException("GitHub check request timed out");
 		} catch (ExecutionException | JacksonException ex) {
-			throw new PublicationException("GitHub check response could not be read");
+			throw new CheckPublicationException("GitHub check response could not be read");
 		}
 	}
 
@@ -183,9 +193,9 @@ public class GitHubChecksClient {
 				return token;
 			}
 		} catch (IOException ex) {
-			throw new PublicationException("Unable to read the GitHub Checks installation token file");
+			throw new CheckPublicationException("Unable to read the GitHub Checks installation token file");
 		}
-		throw new PublicationException("The GitHub Checks installation token file must contain a bearer token");
+		throw new CheckPublicationException("The GitHub Checks installation token file must contain a bearer token");
 	}
 
 	private static IllegalStateException invalidConfiguration() {
@@ -196,23 +206,5 @@ public class GitHubChecksClient {
 	@PreDestroy
 	void close() {
 		http.shutdownNow();
-	}
-
-	/** A sanitized API or credential failure with a retry delay. */
-	public static final class PublicationException extends RuntimeException {
-		private final long retrySeconds;
-
-		PublicationException(String message) {
-			this(message, 60);
-		}
-
-		PublicationException(String message, long retrySeconds) {
-			super(message);
-			this.retrySeconds = retrySeconds;
-		}
-
-		public long retrySeconds() {
-			return retrySeconds;
-		}
 	}
 }

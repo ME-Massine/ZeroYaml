@@ -75,13 +75,19 @@ class GitHubRepositorySource implements RepositorySource {
 		var response = send(treeRequest(repository, revision), repository);
 		var status = response.statusCode();
 		if (status != 200) {
-			if (status == 429 || status == 403 && (response.headers().firstValue("Retry-After").isPresent()
-					|| response.headers().firstValue("X-RateLimit-Remaining").filter("0"::equals).isPresent())) {
+			if (rateLimited(response)) {
 				throw new RepositoryRateLimitedException(describeStatus(status, repository), retryAfter(response));
 			}
 			throw new RepositorySnapshotUnavailableException(describeStatus(status, repository));
 		}
 		return toSnapshot(response.body(), repository);
+	}
+
+	/** GitHub also answers 403 for missing permissions, so only its rate-limit headers identify a limit there. */
+	static boolean rateLimited(HttpResponse<?> response) {
+		var status = response.statusCode();
+		return status == 429 || status == 403 && (response.headers().firstValue("Retry-After").isPresent()
+				|| response.headers().firstValue("X-RateLimit-Remaining").filter("0"::equals).isPresent());
 	}
 
 	private static Duration retryAfter(HttpResponse<?> response) {

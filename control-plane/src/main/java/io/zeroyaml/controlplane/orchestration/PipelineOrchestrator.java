@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -110,7 +111,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 	@Override
 	public void handle(RepositoryPushEvent event) {
 		Objects.requireNonNull(event, "event must not be null");
-		worker.execute(() -> runLogged("push delivery " + event.deliveryId(), () -> process(event, 0)));
+		worker.execute(() -> runLogged("push delivery " + event.deliveryId(), () -> process(event, 0, null)));
 	}
 
 	@Override
@@ -148,25 +149,48 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 		for (var push : due) {
 			var deliveryId = push.event().deliveryId();
 			rateLimitedPushes.remove(deliveryId);
-			runLogged("push delivery " + deliveryId, () -> process(push.event(), push.attempt()));
+			runLogged("push delivery " + deliveryId, () -> process(push.event(), push.attempt(), push.check()));
 		}
 	}
 
-	private void process(RepositoryPushEvent event, int attempt) {
+	/** Once a check is recorded, every way out leaves it with a run, a scheduled retry, or a final outcome. */
+	private void process(RepositoryPushEvent event, int attempt, UUID recordedCheck) {
+		var check = recordedCheck;
+		try {
+			if (!accepts(event)) {
+				// The connection can change while a rate-limited push waits for its retry.
+				checks.finishPreflight(check, PreflightOutcome.INSPECTION_FAILED);
+				return;
+			}
+			if (check == null) {
+				check = checks.record(event);
+			}
+			startPipeline(event, attempt, check);
+		}
+		catch (RuntimeException ex) {
+			checks.finishPreflight(check, PreflightOutcome.INTERNAL_ERROR);
+			throw ex;
+		}
+	}
+
+	private boolean accepts(RepositoryPushEvent event) {
 		var repository = event.repository();
 		var connection = connections.find(repository);
 		if (connection.isEmpty()) {
 			log.info("Push delivery {} for {} is ignored: the repository is not connected",
 					event.deliveryId(), repository.fullName());
-			return;
+			return false;
 		}
 		if (!connection.get().status().acceptsEvents()) {
 			log.info("Push delivery {} for {} is ignored: the connection is {}",
 					event.deliveryId(), repository.fullName(), connection.get().status());
-			return;
+			return false;
 		}
+		return true;
+	}
 
-		var check = checks.record(event);
+	private void startPipeline(RepositoryPushEvent event, int attempt, UUID check) {
+		var repository = event.repository();
 		var reference = new RepositoryReference(source.location(repository), event.commitSha().value());
 		final RepositorySnapshot snapshot;
 		try {
@@ -176,7 +200,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 			if (attempt < 2 && ex.retryAfter().compareTo(Duration.ofHours(12)) <= 0
 					&& (rateLimitedPushes.containsKey(event.deliveryId()) || rateLimitedPushes.size() < QUEUE_CAPACITY)) {
 				var delay = ex.retryAfter().multipliedBy(1L << attempt);
-				rateLimitedPushes.put(event.deliveryId(), new RateLimitedPush(event, attempt + 1, clock.instant().plus(delay)));
+				rateLimitedPushes.put(event.deliveryId(), new RateLimitedPush(event, check, attempt + 1, clock.instant().plus(delay)));
 				log.warn("Push delivery {} was rate limited; a retry is scheduled", event.deliveryId());
 			} else {
 				log.warn("Push delivery {} was rate limited and cannot be retried automatically; redeliver it later", event.deliveryId());
@@ -223,7 +247,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 		}
 	}
 
-	private record RateLimitedPush(RepositoryPushEvent event, int attempt, Instant retryAt) { }
+	private record RateLimitedPush(RepositoryPushEvent event, UUID check, int attempt, Instant retryAt) { }
 
 	private static void runLogged(String work, Runnable task) {
 		try {

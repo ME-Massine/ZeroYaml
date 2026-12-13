@@ -48,19 +48,29 @@ instances that share a database. The publisher uses the existing
 PostgreSQL retains the delivery identity, plan association, remote check ID,
 and publication progress. The background publisher looks up a check by its
 external ID before creating it, which also recovers a create whose response
-was lost. A PostgreSQL advisory lock serializes publishers for each delivery. Early
-pipeline completion can skip the in-progress check, while queued is always
-the initial write. Publication retries start at one minute, back off, and
-honor GitHub's rate-limit headers. After eight consecutive errors, correct
-the cause and redeliver the push to resume checks for that delivery. Pipeline
-execution has its own lifecycle. To disable publication, remove all three check
-settings and restart the Control Plane. Keep the V9 data so re-enabling checks
-can reuse existing remote IDs. A database rollback requires the pre-V9 backup
-and Flyway history.
+was lost. A publisher claims a check for two minutes and holds no transaction
+during the GitHub call. A publisher that stops mid-call leaves the check to the
+next one after the claim expires. Early pipeline completion can skip the
+in-progress check, while queued is always the initial write. Publication retries
+start at one minute and back off. After eight consecutive errors, correct
+the cause and redeliver the push to resume checks for that delivery.
 
-When a repository inspection fails or runs out of rate-limit retries, the
-check reports a failure. A redelivery that later completes a run updates the
-same check with the run's terminal result. When the Control Plane stops
+A GitHub rate limit covers the whole installation token. The Control Plane
+instance that receives it pauses all check publication until the limit resets,
+and the refused attempt does not count toward the eight errors.
+
+A plan or outcome that PostgreSQL does not accept stays in memory, in order, and
+is written before the next publication. Pipeline execution does not wait for it.
+
+Pipeline execution has its own lifecycle. To disable publication, clear all three check
+settings and restart the Control Plane. Keep the `github_check_run` data so
+re-enabling checks can reuse existing remote IDs. A database rollback requires a
+backup and Flyway history from before the migration that creates that table.
+
+When a repository inspection fails, runs out of rate-limit retries, or an
+unexpected error prevents the run from being recorded, the check reports a
+failure. A redelivery that creates a run moves the same check back to queued or
+in progress, and then to the run's terminal result. When the Control Plane stops
 before it records a plan or an inspection result, redeliver the push so it
 can resume that work. Historical runs do not receive checks retroactively.
 
