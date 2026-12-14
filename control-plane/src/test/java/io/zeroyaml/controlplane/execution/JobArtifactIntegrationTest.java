@@ -406,8 +406,70 @@ class JobArtifactIntegrationTest {
 	private Void startUpload(UUID id, CountDownLatch ready, CountDownLatch start) throws InterruptedException {
 		ready.countDown();
 		assertTrue(start.await(5, TimeUnit.SECONDS));
-		store.put(id, "runner", "instance", 0, new byte[]{2}, false);
-		return null;
+		var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+		while (true) {
+			try {
+				store.put(id, "runner", "instance", 0, new byte[]{2}, false);
+				return null;
+			} catch (JobArtifactStore.UploadBusy busy) {
+				if (System.nanoTime() >= deadline) { throw busy; }
+				Thread.sleep(10);
+			}
+		}
+	}
+
+	@Test void incompleteDirectorySyncKeepsChargeEvenWhenRetryFindsTheFileAbsent() throws Exception {
+		store.put(job, "runner", "instance", 0, new byte[]{1}, false);
+		store.put(job, "runner", "instance", 1, new byte[0], true);
+		jdbc.sql("UPDATE job_artifact SET expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE job_id=:id")
+				.param("id", job).update();
+		var reaper = spy(store);
+		doThrow(new java.io.IOException("directory sync interrupted")).doCallRealMethod().when(reaper).syncDirectory(any());
+
+		reaper.reap();
+		assertFalse(Files.exists(directory.resolve(job + ".tar")));
+		assertEquals(1, chargedBytes(), "unlink alone must not release quota");
+		assertEquals(1L, jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id")
+				.param("id", job).query(Long.class).single());
+
+		reaper.reap();
+		verify(reaper, times(2)).syncDirectory(directory.toRealPath());
+		assertEquals(0, chargedBytes());
+		assertEquals(0L, jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id")
+				.param("id", job).query(Long.class).single());
+	}
+
+	@Test void accountingLockRejectsBeforeMutationAndAllowsRetryAfterRelease() {
+		var request = PutArtifactRequest.newBuilder().setJobId(job.toString())
+				.setRunnerId("runner").setInstanceId("instance").setContent(ByteString.copyFrom(new byte[]{1})).build();
+		var service = new GrpcJobArtifactService(store);
+		var response = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+		var completed = new java.util.concurrent.atomic.AtomicBoolean();
+		var observer = new io.grpc.stub.StreamObserver<PutArtifactResponse>() {
+			public void onNext(PutArtifactResponse value) { }
+			public void onError(Throwable error) { response.set(error); }
+			public void onCompleted() { completed.set(true); }
+		};
+		var runner = Context.current().withValue(JobLogAuthentication.RUNNER_ID, "runner");
+		var lockingTransaction = new TransactionTemplate(transactions);
+		try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+			lockingTransaction.executeWithoutResult(tx -> {
+				jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
+				var rejected = worker.submit(() -> runner.run(() -> service.putArtifact(request, observer)));
+				assertDoesNotThrow(() -> { rejected.get(2, TimeUnit.SECONDS); });
+				assertEquals(Status.Code.ABORTED, Status.fromThrowable(response.get()).getCode());
+				assertFalse(completed.get());
+				assertEquals(0, chargedBytes());
+				assertFalse(Files.exists(directory.resolve(job + ".tar")));
+				assertEquals(0L, jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id")
+						.param("id", job).query(Long.class).single());
+			});
+		}
+		response.set(null);
+		runner.run(() -> service.putArtifact(request, observer));
+		assertNull(response.get());
+		assertTrue(completed.get());
+		assertEquals(1, chargedBytes());
 	}
 
 	@Test void abandonedUploadsExpireWithoutWaitingForPublishedRetention() throws Exception {

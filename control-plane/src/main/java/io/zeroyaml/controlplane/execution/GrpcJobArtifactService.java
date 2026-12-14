@@ -41,6 +41,9 @@ class GrpcJobArtifactService extends JobArtifactServiceGrpc.JobArtifactServiceIm
 			try {
 				store.put(job, request.getRunnerId(), request.getInstanceId(),
 						request.getOffset(), request.getContent().toByteArray(), request.getComplete());
+			} catch (JobArtifactStore.UploadBusy busy) {
+				response.onError(UPLOAD_BUSY.asRuntimeException());
+				return;
 			} catch (StatusRuntimeException failure) {
 				var code = failure.getStatus().getCode();
 				if (code == Status.Code.INTERNAL || code == Status.Code.ABORTED) {

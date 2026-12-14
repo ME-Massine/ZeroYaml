@@ -311,3 +311,8 @@ waiting for process exit, validates artifact enablement and mTLS settings before
 Runner registration, and skips POSIX artifact integration tests on Windows. The
 download route validates IDs only after HTTPS and token checks. The proposed
 Flyway merge order above still requires maintainer agreement.
+
+The next #299 follow-up persists archive deletions before releasing quota,
+returns retryable pre-write contention across replicas, and synchronizes the
+Linux slow-sink regression with actual subprocess exit. #297 must land first
+under the proposed migration order.

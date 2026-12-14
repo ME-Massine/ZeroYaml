@@ -114,7 +114,11 @@ class JobArtifactStore {
 		if (offset < 0 || content.length > CHUNK_BYTES || (complete && content.length != 0)
 				|| (!complete && content.length == 0)) { throw Status.INVALID_ARGUMENT.asRuntimeException(); }
 		transaction.executeWithoutResult(tx -> {
-			lock();
+			// A busy replica or reaper has not admitted this request. Only
+			// this specific pre-mutation result is safe for the Runner to retry.
+			if (!jdbc.sql("SELECT pg_try_advisory_xact_lock(178178)").query(Boolean.class).single()) {
+				throw new UploadBusy();
+			}
 			var state = uploadState(job);
 			if (!state.initialized()) {
 				throw Status.UNAVAILABLE.withDescription("Artifact quota inventory is not ready").asRuntimeException();
@@ -249,6 +253,8 @@ class JobArtifactStore {
 		}
 	}
 
+	static final class UploadBusy extends RuntimeException { }
+
 	static final class DownloadBusy extends RuntimeException { }
 
 	private void lock() {
@@ -378,10 +384,18 @@ class JobArtifactStore {
 					// Validate the entry before attempting deletion; retain existing charge
 					// if this is now a directory, symlink, or otherwise unreadable.
 					physicalSize(archive);
-					if (ArtifactReadLeases.deleteIdle(archive) && row.isPresent()) {
+					if (!ArtifactReadLeases.deleteIdle(archive)) { return; }
+					// Even an already absent file may reflect an earlier unlink
+					// whose directory sync failed. Persist absence before quota
+					// or metadata can be released by this transaction.
+					syncDirectory(root);
+					if (row.isPresent()) {
 						jdbc.sql("DELETE FROM job_artifact WHERE job_id=:id").param("id", id).update();
 					}
-				} else if (hasUncommittedTail(archive, row.get())) {
+					quota.setCharge(id, quota.charge(id), 0);
+					return;
+				}
+				if (hasUncommittedTail(archive, row.get())) {
 					try (var data = new RandomAccessFile(archive.toFile(), "rw")) {
 						data.setLength(row.get().size());
 						data.getFD().sync();

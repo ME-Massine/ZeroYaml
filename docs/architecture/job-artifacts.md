@@ -77,8 +77,9 @@ stream draining continues within the capture deadline before the Runner publishe
 an exact byte offset and a separate empty completion marker. The assignment must
 match a queued or running Job that belongs to a run. Offset gaps, replays, and
 writes to complete bundles fail with `FAILED_PRECONDITION`; attribution failures
-return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Temporary worker
-contention returns `ABORTED` before any write. Old servers return
+return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Temporary worker or cross-replica accounting lock contention returns
+`ABORTED` before any mutation. Post-admission failures do not return the
+retryable status. Old servers return
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 
@@ -104,7 +105,9 @@ periodic sweep requested every minute on a dedicated single worker inventories
 files outside the accounting lock, then takes that lock per candidate and
 rechecks its current state before changing anything. Unexpected entries and
 candidate failures are reported without stopping unrelated cleanup. Unreclaimed
-bytes and entries remain charged. File writes and sweeps do not hold lifecycle
+bytes and entries remain charged. The reaper syncs the archive directory before
+releasing quota for an unlink, including when a prior sweep left the file absent
+but did not durably finish the deletion. File writes and sweeps do not hold lifecycle
 row locks or run on the pipeline scheduler.
 An open download may finish after expiry. Readers in one process share a locked
 descriptor but keep independent offsets; an interrupted download cannot close

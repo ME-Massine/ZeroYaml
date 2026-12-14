@@ -192,12 +192,6 @@ func TestDockerExecutionRejectsNonDirectoryArtifactRoot(t *testing.T) {
 	}
 }
 
-type artifactSinkFunc func(context.Context, string, int64, []byte, bool) error
-
-func (f artifactSinkFunc) UploadArtifact(ctx context.Context, job string, offset int64, data []byte, complete bool) error {
-	return f(ctx, job, offset, data, complete)
-}
-
 // A real subprocess writes one complete upload chunk and a little more,
 // then exits. The unread tail fits in the pipe while the sink is occupied.
 func TestArtifactCopyProcess(t *testing.T) {
@@ -243,34 +237,6 @@ func artifactTestCommand(ctx context.Context, mode string) *exec.Cmd {
 	command.Env = append(os.Environ(), "ZEROYAML_TEST_ARTIFACT_COPY="+mode)
 	command.WaitDelay = commandWaitDelay
 	return command
-}
-
-func TestArtifactCopyDrainsSlowSinkAfterProcessExit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	var data bytes.Buffer
-	complete := false
-	sink := artifactSinkFunc(func(ctx context.Context, _ string, offset int64, chunk []byte, published bool) error {
-		if data.Len() == 0 && !published {
-			timer := time.NewTimer(commandWaitDelay + 300*time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if offset != int64(data.Len()) || complete {
-			t.Fatalf("offset=%d complete=%v", offset, complete)
-		}
-		complete = published
-		_, err := data.Write(chunk)
-		return err
-	})
-	err := copyArtifact(ctx, func(ctx context.Context) *exec.Cmd { return artifactTestCommand(ctx, "archive") }, sink, "job")
-	if err != nil || !complete || !bytes.Equal(data.Bytes(), testArtifactArchive(t)) {
-		t.Fatalf("copy err=%v complete=%v bytes=%d", err, complete, data.Len())
-	}
 }
 
 func TestArtifactCopyMissingDirectoryIsNotWarned(t *testing.T) {

@@ -44,6 +44,23 @@ class JobArtifactAdmissionTest {
 		assertNull(recovered.error.get());
 		assertTrue(recovered.completed);
 	}
+	@Test void onlyTypedPreWriteContentionIsRetryable() {
+		var store = mock(JobArtifactStore.class);
+		doThrow(new JobArtifactStore.UploadBusy(), Status.ABORTED.asRuntimeException())
+				.when(store).put(any(), anyString(), anyString(), anyLong(), any(), anyBoolean());
+		var service = new GrpcJobArtifactService(store);
+		var request = PutArtifactRequest.newBuilder().setJobId(UUID.randomUUID().toString())
+				.setRunnerId("runner").setInstanceId("instance").build();
+		var runner = Context.current().withValue(JobLogAuthentication.RUNNER_ID, "runner");
+		var preWrite = new Reply();
+		runner.run(() -> service.putArtifact(request, preWrite));
+		assertEquals(Status.Code.ABORTED, Status.fromThrowable(preWrite.error.get()).getCode());
+
+		var ambiguous = new Reply();
+		runner.run(() -> service.putArtifact(request, ambiguous));
+		assertEquals(Status.Code.INTERNAL, Status.fromThrowable(ambiguous.error.get()).getCode());
+	}
+
 	private static class Reply implements StreamObserver<PutArtifactResponse> {
 		final AtomicReference<Throwable> error = new AtomicReference<>();
 		boolean completed;
