@@ -202,7 +202,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 - Issue #178: local implementation on `feat/issue-178-job-artifacts` adds opt-in
   Runner collection from `artifacts/`, bounded mTLS chunk uploads, persistent
-  filesystem bundles with PostgreSQL metadata (V8), retention and size quotas,
+  filesystem bundles with PostgreSQL metadata (V9), retention and size quotas,
   and authenticated HTTPS downloads scoped to a run and Job. This work is not
   merged or released, and #178 remains open pending review and human merge.
   See [Job artifacts](architecture/job-artifacts.md). PR #299 follow-up isolates
@@ -211,10 +211,10 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   Download interruption cannot close another reader's descriptor. Bulk storage
   reconciliation runs only on the reaper, with each candidate rechecked under
   the accounting lock. The next follow-up reserves cleanup, log flush, and
-  terminal reporting time before artifact capture. V9 accounts for upload
+  terminal reporting time before artifact capture. The durable ledger accounts for upload
   bytes incrementally, preserving a durable charge across failed writes or
-  commit, and download admission does not wait on the accounting lock.
-  Runner tests and vet passed; a PostgreSQL 17 smoke verified V9 startup,
+  commit, and download admission has one bounded lock wait per replica.
+  Runner tests and vet passed; a PostgreSQL 17 smoke verified initial ledger startup,
   rollback accounting, reaping, and nonblocking downloads. Initial local verification: isolated Control Plane `mvnw.cmd --batch-mode verify`
   reported 661 tests, zero failures/errors, and three opt-in skips; Runner
   `go test ./...`, `go vet ./...`, and the opt-in real-Docker artifact capture
@@ -283,7 +283,13 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 Every pull request must update this file so that the current state, completed work, in-progress work, next steps, and risks remain visible.
 
-PR #299 review fixes: V8 avoids the merged V7; one artifact handler preserves seven log workers; incomplete uploads expire after five minutes of inactivity; shared file locks keep active downloads charged; 64 KiB batching uses a two-minute transfer bound. Local review fixes remain unmerged.
+PR #299 review fixes remain unmerged. One artifact handler preserves seven log
+workers; 64 KiB chunks retry pre-write contention with jitter until the capture
+deadline. Incomplete uploads expire after five minutes of inactivity, and shared
+file leases keep active downloads charged. Each reaper candidate is isolated.
+First-chunk metadata is committed before disk I/O to keep lifecycle row locks
+out of the storage path. Proposed Flyway sequence: #297 at V8, #299 at V9–V10,
+then #300 at a renumbered V11. Recheck this order before merge.
 
 Review validation: isolated Control Plane `mvnw.cmd --batch-mode verify` passed
 with 667 tests, zero failures/errors, and 3 opt-in skips. Runner `go test ./...`,

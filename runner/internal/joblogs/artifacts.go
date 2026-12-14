@@ -2,6 +2,7 @@ package joblogs
 
 import (
 	"context"
+	"math/rand/v2"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -13,33 +14,46 @@ import (
 // UploadArtifact sends an opaque tar stream using the same authenticated connection
 // as output. Publication happens only after the Docker copy process succeeds.
 func (r *Reporter) UploadArtifact(ctx context.Context, job string, offset int64, data []byte, complete bool) error {
-	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
-	defer cancel()
+	// The capture context normally owns the retry budget. Keep other callers
+	// bounded too, while applying the configured timeout to each RPC attempt.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.timeout)
+		defer cancel()
+	}
 	client := runnerv1.NewJobArtifactServiceClient(r.connection)
 	request := &runnerv1.PutArtifactRequest{
 		JobId: job, RunnerId: r.identity.RunnerID, InstanceId: r.identity.InstanceID,
 		Offset: offset, Content: data, Complete: complete,
 	}
-	return sendArtifactChunk(callCtx, client, request)
+	return sendArtifactChunk(ctx, r.timeout, client, request)
 }
 
 // ABORTED is reserved for admission rejection before a write. Retrying any other
 // status risks duplicating a committed chunk if its acknowledgement was lost.
-func sendArtifactChunk(ctx context.Context, client runnerv1.JobArtifactServiceClient, request *runnerv1.PutArtifactRequest) error {
-	const maxAttempts = 5
+func sendArtifactChunk(ctx context.Context, callTimeout time.Duration, client runnerv1.JobArtifactServiceClient, request *runnerv1.PutArtifactRequest) error {
+	const maxBackoff = 250 * time.Millisecond
 	backoff := 25 * time.Millisecond
-	for attempt := 1; ; attempt++ {
-		_, err := client.PutArtifact(ctx, request)
-		if status.Code(err) != codes.Aborted || attempt == maxAttempts {
+	for {
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		attempt, cancel := context.WithTimeout(ctx, callTimeout)
+		_, err := client.PutArtifact(attempt, request)
+		cancel()
+		if status.Code(err) != codes.Aborted {
 			return err
 		}
-		timer := time.NewTimer(backoff)
+
+		// Jitter concurrent uploaders instead of repeatedly waking them together.
+		delay := backoff/2 + rand.N(backoff/2)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return status.FromContextError(ctx.Err()).Err()
 		case <-timer.C:
-			backoff *= 2
+			backoff = min(2*backoff, maxBackoff)
 		}
 	}
 }

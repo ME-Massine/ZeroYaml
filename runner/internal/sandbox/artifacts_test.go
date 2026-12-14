@@ -7,8 +7,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type artifactSinkStub struct {
@@ -110,5 +114,25 @@ func TestArtifactWriterBatchesSmallWrites(t *testing.T) {
 		if len(chunk) != 65536 {
 			t.Fatal("partial chunk sent before EOF")
 		}
+	}
+}
+
+func TestArtifactCaptureLogsSkipAndSafeRPCCode(t *testing.T) {
+	var logs bytes.Buffer
+	s := New("docker", slog.New(slog.NewTextHandler(&logs, nil)), nil, 5*time.Second)
+	calls := 0
+	s.artifactCopy = func(context.Context, string, string) error {
+		calls++
+		return status.Error(codes.ResourceExhausted, "raw remote message")
+	}
+	short, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	s.collectArtifacts(short, "container", "short")
+	s.collectArtifacts(context.Background(), "container", "full")
+	got := logs.String()
+	if calls != 1 || !strings.Contains(got, "capture skipped") ||
+		!strings.Contains(got, "job_id=short") || !strings.Contains(got, "job_id=full") ||
+		!strings.Contains(got, "grpc_code=ResourceExhausted") || strings.Contains(got, "raw remote message") {
+		t.Fatalf("calls = %d, logs = %s", calls, got)
 	}
 }

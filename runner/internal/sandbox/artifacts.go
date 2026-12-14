@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/MohamedMBG/ZeroYaml/runner/internal/joblogs"
+	"google.golang.org/grpc/status"
 )
 
 // WithArtifacts enables best-effort opaque archive delivery. Call before sharing
@@ -24,7 +25,10 @@ func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink, report
 		writer := &artifactWriter{ctx: ctx, sink: sink, job: job}
 		command.Stdout = writer
 		if err := command.Run(); err != nil {
-			return errors.New("artifact copy or delivery failed")
+			if writer.err != nil {
+				return writer.err
+			}
+			return errors.New("artifact copy failed")
 		}
 		if err := writer.flush(); err != nil {
 			return err
@@ -40,6 +44,7 @@ type artifactWriter struct {
 	job     string
 	offset  int64
 	pending []byte
+	err     error
 }
 
 func (w *artifactWriter) flush() error {
@@ -47,6 +52,7 @@ func (w *artifactWriter) flush() error {
 		return nil
 	}
 	if err := w.sink.UploadArtifact(w.ctx, w.job, w.offset, w.pending, false); err != nil {
+		w.err = err
 		return err
 	}
 	w.offset += int64(len(w.pending))
@@ -58,7 +64,8 @@ func (w *artifactWriter) Write(data []byte) (int, error) {
 	for len(data) > 0 {
 		n := min(len(data), 65536-len(w.pending))
 		if w.offset+int64(len(w.pending))+int64(n) > 100<<20 {
-			return written, errors.New("artifact size limit exceeded")
+			w.err = errors.New("artifact size limit exceeded")
+			return written, w.err
 		}
 		w.pending = append(w.pending, data[:n]...)
 		written += n
@@ -92,12 +99,21 @@ func (s *Sandbox) collectArtifacts(ctx context.Context, container, job string) {
 		}
 		budget = min(budget, time.Until(cutoff))
 		if budget <= 0 {
+			s.logger.WarnContext(ctx, "job artifact capture skipped",
+				slog.String("job_id", job), slog.String("reason", "insufficient time before execution deadline"))
 			return
 		}
 	}
 	captureCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if err := s.artifactCopy(captureCtx, container, job); err != nil {
-		s.logger.WarnContext(ctx, "job artifact unavailable", slog.String("job_id", job))
+		fields := []any{slog.String("job_id", job)}
+		if st, ok := status.FromError(err); ok {
+			// Log the stable code, not the remote message or Docker output.
+			fields = append(fields, slog.String("grpc_code", st.Code().String()))
+			s.logger.WarnContext(ctx, "job artifact upload failed", fields...)
+		} else {
+			s.logger.WarnContext(ctx, "job artifact copy failed", fields...)
+		}
 	}
 }

@@ -1,8 +1,11 @@
 package joblogs
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	runnerv1 "github.com/MohamedMBG/ZeroYaml/runner/gen/runner/v1"
@@ -17,7 +20,7 @@ func (f artifactClientFunc) PutArtifact(ctx context.Context, req *runnerv1.PutAr
 	return f(ctx, req)
 }
 
-func TestArtifactRetriesOnlyPrewriteRejectionAndBoundsAttempts(t *testing.T) {
+func TestArtifactRetriesOnlyPrewriteRejection(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		failures int
@@ -26,7 +29,6 @@ func TestArtifactRetriesOnlyPrewriteRejectionAndBoundsAttempts(t *testing.T) {
 		result   codes.Code
 	}{
 		{"temporary contention", 2, codes.Aborted, 3, codes.OK},
-		{"persistent contention", 10, codes.Aborted, 5, codes.Aborted},
 		{"quota exhaustion", 1, codes.ResourceExhausted, 1, codes.ResourceExhausted},
 		{"ambiguous transport failure", 1, codes.Unavailable, 1, codes.Unavailable},
 		{"ambiguous internal failure", 1, codes.Internal, 1, codes.Internal},
@@ -46,7 +48,7 @@ func TestArtifactRetriesOnlyPrewriteRejectionAndBoundsAttempts(t *testing.T) {
 				}
 				return &runnerv1.PutArtifactResponse{}, nil
 			})
-			if actual := status.Code(sendArtifactChunk(ctx, client, req)); actual != tc.result || calls != tc.attempts {
+			if actual := status.Code(sendArtifactChunk(ctx, time.Second, client, req)); actual != tc.result || calls != tc.attempts {
 				t.Fatalf("status = %v, attempts = %d; want %v, %d", actual, calls, tc.result, tc.attempts)
 			}
 		})
@@ -62,7 +64,87 @@ func TestArtifactContentionBackoffStopsOnCancellation(t *testing.T) {
 		cancel()
 		return nil, status.Error(codes.Aborted, "admission busy")
 	})
-	if actual := status.Code(sendArtifactChunk(ctx, client, &runnerv1.PutArtifactRequest{})); actual != codes.Canceled || calls != 1 {
+	if actual := status.Code(sendArtifactChunk(ctx, time.Second, client, &runnerv1.PutArtifactRequest{})); actual != codes.Canceled || calls != 1 {
 		t.Fatalf("status = %v, attempts = %d; want cancelled after one attempt", actual, calls)
 	}
+}
+
+func TestArtifactRetriesUntilCaptureDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		calls := 0
+		client := artifactClientFunc(func(attempt context.Context, _ *runnerv1.PutArtifactRequest) (*runnerv1.PutArtifactResponse, error) {
+			calls++
+			deadline, ok := attempt.Deadline()
+			if !ok || time.Until(deadline) > 100*time.Millisecond {
+				t.Fatal("RPC attempt is not independently bounded")
+			}
+			return nil, status.Error(codes.Aborted, "admission busy")
+		})
+		if code := status.Code(sendArtifactChunk(ctx, 100*time.Millisecond, client, &runnerv1.PutArtifactRequest{})); code != codes.DeadlineExceeded || calls <= 5 {
+			t.Fatalf("status = %v, attempts = %d; want capture deadline after more than five attempts", code, calls)
+		}
+	})
+}
+
+func TestTwoConcurrentArtifactUploadsBothPublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Model one available server worker and one storage write held beyond the
+		// old 375 ms retry window. Reject contention before changing any bytes.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		worker := make(chan struct{}, 1)
+		firstEntered := make(chan struct{})
+		results := make(chan error, 2)
+		archives := make(map[string][]byte)
+		published := make(map[string]bool)
+		client := artifactClientFunc(func(_ context.Context, req *runnerv1.PutArtifactRequest) (*runnerv1.PutArtifactResponse, error) {
+			select {
+			case worker <- struct{}{}:
+				defer func() { <-worker }()
+			default:
+				return nil, status.Error(codes.Aborted, "admission busy")
+			}
+			if req.JobId == "first" && req.Offset == 0 {
+				close(firstEntered)
+				time.Sleep(time.Second)
+			}
+			if req.Offset != int64(len(archives[req.JobId])) || published[req.JobId] {
+				return nil, status.Error(codes.FailedPrecondition, "wrong offset or duplicate publication")
+			}
+			archives[req.JobId] = append(archives[req.JobId], req.Content...)
+			published[req.JobId] = req.Complete
+			return &runnerv1.PutArtifactResponse{}, nil
+		})
+		first := bytes.Repeat([]byte{1}, 2*64*1024+17)
+		second := bytes.Repeat([]byte{2}, 2*64*1024+31)
+		upload := func(job string, data []byte) {
+			send := func(offset int, chunk []byte, complete bool) error {
+				return sendArtifactChunk(ctx, 2*time.Second, client, &runnerv1.PutArtifactRequest{
+					JobId: job, Offset: int64(offset), Content: chunk, Complete: complete,
+				})
+			}
+			for offset := 0; offset < len(data); {
+				end := min(offset+64*1024, len(data))
+				if err := send(offset, data[offset:end], false); err != nil {
+					results <- fmt.Errorf("upload %s: %w", job, err)
+					return
+				}
+				offset = end
+			}
+			results <- send(len(data), nil, true)
+		}
+		go upload("first", first)
+		<-firstEntered
+		go upload("second", second)
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !published["first"] || !published["second"] || !bytes.Equal(archives["first"], first) || !bytes.Equal(archives["second"], second) {
+			t.Fatal("both full archives must be published with exact bytes")
+		}
+	})
 }

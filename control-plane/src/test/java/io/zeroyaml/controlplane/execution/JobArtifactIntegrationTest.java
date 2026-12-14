@@ -68,7 +68,7 @@ class JobArtifactIntegrationTest {
 
     private void resetQuota() {
         jdbc.sql("DELETE FROM job_artifact_disk_charge").update();
-        jdbc.sql("UPDATE job_artifact_disk_quota SET initialized = FALSE, used_bytes = 0 WHERE singleton").update();
+        jdbc.sql("UPDATE job_artifact_disk_quota SET initialized = FALSE, used_bytes = 0, unmanaged_bytes = 0 WHERE singleton").update();
     }
 
     private long chargedBytes() {
@@ -139,8 +139,11 @@ class JobArtifactIntegrationTest {
         assertThrows(org.springframework.transaction.TransactionSystemException.class,
                 () -> failAfterReservation().put(job, "runner", "instance", 0, new byte[8], false));
         assertEquals(8, Files.size(directory.resolve(job+".tar")));
-        assertEquals(0L, jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id = :job")
+        // The staging row is deliberately committed before the append. Removing
+        // the synthetic Job cascades only metadata, not the durable disk charge.
+        assertEquals(0L, jdbc.sql("SELECT size_bytes FROM job_artifact WHERE job_id = :job")
                 .param("job", job).query(Long.class).single());
+        jdbc.sql("DELETE FROM job WHERE id = :job").param("job", job).update();
         assertEquals(8, chargedBytes());
         var other = addRunnerJob(2);
         assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(StatusRuntimeException.class,
@@ -168,6 +171,82 @@ class JobArtifactIntegrationTest {
         assertFalse(Files.exists(orphan));
     }
 
+    @Test void firstAppendDoesNotHoldPipelineParentLocksWhileStorageIsStalled() throws Exception {
+        var reserved = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var pausedTransactions = mock(PlatformTransactionManager.class);
+        when(pausedTransactions.getTransaction(any())).thenAnswer(call -> transactions.getTransaction(call.getArgument(0)));
+        var commits = new AtomicInteger();
+        doAnswer(call -> {
+            transactions.commit(call.getArgument(0));
+            if (commits.incrementAndGet() == 1) {
+                // Pause immediately before the append, while the outer advisory transaction is still live.
+                reserved.countDown();
+                assertTrue(resume.await(10, TimeUnit.SECONDS));
+            }
+            return null;
+        }).when(pausedTransactions).commit(any());
+        doAnswer(call -> {
+            transactions.rollback(call.getArgument(0));
+            return null;
+        }).when(pausedTransactions).rollback(any());
+        var paused = new JobArtifactStore(jdbc,pausedTransactions,directory.toString(),8,12,604800);
+
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var upload = workers.submit(() -> paused.put(job, "runner", "instance", 0, new byte[]{1}, false));
+            try {
+                assertTrue(reserved.await(5, TimeUnit.SECONDS));
+                new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+                    assertEquals(job, jdbc.sql("SELECT id FROM job WHERE id = :id FOR UPDATE NOWAIT")
+                            .param("id", job).query(UUID.class).single());
+                    assertEquals(run, jdbc.sql("SELECT id FROM pipeline_run WHERE id = :id FOR UPDATE NOWAIT")
+                            .param("id", run).query(Long.class).single());
+                });
+                assertEquals(0L, jdbc.sql("SELECT size_bytes FROM job_artifact WHERE job_id = :job")
+                        .param("job", job).query(Long.class).single());
+                assertFalse(Files.exists(directory.resolve(job+".tar")));
+            } finally {
+                resume.countDown();
+            }
+            upload.get(5, TimeUnit.SECONDS);
+        }
+        assertEquals(1L, Files.size(directory.resolve(job+".tar")));
+    }
+
+    @Test void malformedEntriesDoNotPreventUpgradeInventoryAndStillChargeRegularBytes() throws Exception {
+        var unknown = Files.write(directory.resolve("not-a-job.tar"), new byte[8]);
+        var invalid = Files.createDirectory(directory.resolve("not-a-file.tar"));
+        resetQuota();
+        store.reap();
+        assertTrue(Files.isRegularFile(unknown));
+        assertTrue(Files.isDirectory(invalid));
+        assertEquals(8L, chargedBytes());
+        var limit = assertThrows(StatusRuntimeException.class,
+                () -> store.put(job, "runner", "instance", 0, new byte[5], false)).getStatus();
+        assertEquals(Status.Code.RESOURCE_EXHAUSTED, limit.getCode());
+        assertEquals("Aggregate artifact byte quota exceeded", limit.getDescription());
+        store.put(job, "runner", "instance", 0, new byte[4], false);
+        assertEquals(12L, chargedBytes());
+    }
+
+    @Test void aFailedCandidateKeepsItsChargeAndDoesNotStopLaterCleanup() throws Exception {
+        var broken = addRunnerJob(new UUID(Long.MIN_VALUE, Long.MIN_VALUE), 2);
+        store.put(broken, "runner", "instance", 0, new byte[3], false);
+        store.put(job, "runner", "instance", 0, new byte[4], false);
+        jdbc.sql("UPDATE job_artifact SET expires_at = CURRENT_TIMESTAMP - INTERVAL '1 second'").update();
+        var invalid = directory.resolve(broken+".tar");
+        Files.move(invalid, directory.resolve("preserved-fixture"));
+        Files.createDirectory(invalid);
+
+        store.reap();
+
+        assertTrue(Files.isDirectory(invalid));
+        assertFalse(Files.exists(directory.resolve(job+".tar")));
+        assertEquals(3L, chargedBytes());
+        assertEquals(1L, jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id = :job")
+                .param("job", broken).query(Long.class).single());
+    }
+
     private JobArtifactStore failAfterReservation() throws Exception {
         var failingTransactions = mock(PlatformTransactionManager.class);
         when(failingTransactions.getTransaction(any())).thenAnswer(call -> transactions.getTransaction(call.getArgument(0)));
@@ -188,7 +267,7 @@ class JobArtifactIntegrationTest {
         return new JobArtifactStore(jdbc,failingTransactions,directory.toString(),8,12,604800);
     }
 
-    @Test void returnsServiceUnavailableWithoutWaitingForArtifactAccountingLock() throws Exception {
+    @Test void returnsServiceUnavailableAfterBoundedWaitForTheArtifactAccountingLock() throws Exception {
         store.put(job, "runner", "instance", 0, new byte[]{1}, false);
         store.put(job, "runner", "instance", 1, new byte[0], true);
         var properties = new ServerProperties();
@@ -257,7 +336,10 @@ class JobArtifactIntegrationTest {
     }
 
     private UUID addRunnerJob(int position) {
-        var id = UUID.randomUUID();
+        return addRunnerJob(UUID.randomUUID(), position);
+    }
+
+    private UUID addRunnerJob(UUID id, int position) {
         jdbc.sql("INSERT INTO job(id,pipeline_run_id,step_name,step_position,repository_location,revision,command_json,working_directory,status,created_at,queued_at,runner_id,runner_instance_id,step_dependencies) VALUES (:id,:run,:step,:position,'https://example.test/repo','abc','[\"true\"]','.', 'QUEUED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'runner','instance','[]')")
                 .param("id", id).param("run", run).param("step", "upload-"+position).param("position", position).update();
         return id;

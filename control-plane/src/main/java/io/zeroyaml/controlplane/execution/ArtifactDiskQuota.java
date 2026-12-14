@@ -51,6 +51,14 @@ final class ArtifactDiskQuota {
                 .param("delta", bytes - previous).update();
     }
 
+    void setUnmanaged(long bytes) {
+        jdbc.sql("""
+                UPDATE job_artifact_disk_quota
+                SET used_bytes = used_bytes - unmanaged_bytes + :bytes, unmanaged_bytes = :bytes
+                WHERE singleton AND unmanaged_bytes <> :bytes
+                """).param("bytes", bytes).update();
+    }
+
     void initialize(Map<UUID, Long> physical) {
         if (initialized()) { return; }
         physical.forEach((job, bytes) -> setCharge(job, 0, bytes));

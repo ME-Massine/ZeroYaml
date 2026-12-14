@@ -34,7 +34,7 @@ replicas must see the same private directory. A PostgreSQL advisory transaction
 lock serializes accounting and file operations across replicas. The service does
 not provision filesystem permissions; deployment must keep the directory private
 and avoid out-of-band file edits. Stop old Control Plane artifact writers before
-upgrading to V9: older writers do not reserve bytes in the new ledger. V9 rejects
+upgrading to V10: older writers do not reserve bytes in the new ledger. V10 rejects
 new uploads until the background worker charges existing files. The configured
 database pool must allow at least two connections for a quota reservation,
 in addition to capacity for unrelated Control Plane work.
@@ -51,13 +51,20 @@ including any links or filenames produced by an untrusted Job.
 
 Collection is bounded by two minutes and is shortened or skipped to leave time
 for Docker cleanup, final job-log flushing, and the configured terminal status
-report timeout before the execution deadline. It is also skipped after timeout,
-cancellation, checkout failure, or Runner shutdown. Missing
-directories, oversize output, or delivery failures produce a safe warning and
-preserve the original command outcome. Cleanup always follows collection. No
-automatic retry occurs after a write or an ambiguous failure; a failed upload
-never becomes downloadable. The Runner makes a bounded retry of the same chunk
-only when the server explicitly rejects it before writing due to contention.
+report timeout before the execution deadline. With defaults, capture needs
+more than 85 seconds remaining at command exit (two 30-second removals, three
+5-second CLI allowances, a 5-second final log flush, and a 5-second status
+report). Configure both the job and pipeline deadlines to leave this reserve
+plus the expected command and capture time. The Runner warns when the reserve
+leaves no time to capture. It also skips after timeout, cancellation, checkout
+failure, or Runner shutdown. Missing directories, oversize output, or delivery
+failures preserve the command outcome. Delivery warnings include the gRPC status
+code without logging the remote message or archive content. Cleanup always
+follows collection. No automatic retry occurs after a write or an ambiguous
+failure; a failed upload never becomes downloadable. When the server explicitly
+rejects a chunk before writing due to contention, the Runner retries that same
+chunk with capped jittered backoff until the capture deadline. Individual RPCs
+remain bounded by the configured status-report call timeout.
 
 `JobArtifactService.PutArtifact` in `artifact.proto` accepts sequential chunks at
 an exact byte offset and a separate empty completion marker. The assignment must
@@ -68,10 +75,12 @@ contention returns `ABORTED` before any write. Old servers return
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 
-V8 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
-V9 adds a durable aggregate and per-archive charges. An upload reserves any
+V9 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
+V10 adds a durable aggregate and per-archive charges. An upload reserves any
 additional bytes in a separate commit before writing, while retaining the
-accounting lock. Admission reads the ledger and does not scan the volume.
+accounting lock. The first chunk also commits its staging metadata before the filesystem
+write, so brief foreign-key checks do not hold job or run locks across fsync.
+Admission reads the ledger and does not scan the volume.
 The reaper releases excess charge only after truncating a rolled-back tail or
 reclaiming an orphan, including if its Job record was removed. Only committed,
 complete bundles can be read. Collection and publication happen before terminal
@@ -82,16 +91,29 @@ eviction of unexpired output to make room for another Job.
 Admission and download enforce expiry without reconciling unrelated files. A
 periodic sweep requested every minute on a dedicated single worker inventories
 files outside the accounting lock, then takes that lock per candidate and
-rechecks its current state before changing anything. Unreclaimed bytes and
-entries remain charged. Artifact I/O cannot block the pipeline scheduler.
+rechecks its current state before changing anything. Unexpected entries and
+candidate failures are reported without stopping unrelated cleanup. Unreclaimed
+bytes and entries remain charged. File writes and sweeps do not hold lifecycle
+row locks or run on the pipeline scheduler.
 An open download may finish after expiry. Readers in one process share a locked
 descriptor but keep independent offsets; an interrupted download cannot close
 the descriptor used by the others. Busy archives remain charged while the sweep
 continues and are retried on a later sweep. If a download's database transaction fails, its reader is released
 before returning an error. Metadata and files survive service restart. Filesystem
-loss cannot be repaired from metadata. Rollback of V8 requires disabling capture,
-backing up bundles and database together, and restoring a pre-V8 database backup;
-do not edit Flyway history in place.
+loss cannot be repaired from metadata. Rollback requires disabling capture,
+backing up bundles and the database together, and restoring a database backup
+from before the artifact migrations; do not edit Flyway history in place.
+
+### Migration sequencing for open PRs
+
+The proposed merge order is [#297](https://github.com/MohamedMBG/ZeroYaml/pull/297)
+(logs, V8), [#299](https://github.com/MohamedMBG/ZeroYaml/pull/299) (artifacts,
+V9–V10), then [#300](https://github.com/MohamedMBG/ZeroYaml/pull/300) (check runs,
+to be renumbered to V11 by its owner). Recheck the versions on the target branch
+before merging; if the order changes, renumber unmerged migrations to the next
+free versions before deployment. Disposable development databases that applied
+earlier, unmerged V8/V9 artifact migrations need a fresh database before testing
+these versions. Never renumber migrations already applied in a shared environment.
 
 ## Download
 
@@ -104,7 +126,7 @@ policy: TLS plus explicit `server.forward-headers-strategy=NONE` are required.
 Missing/incorrect tokens return `401`, plaintext returns `403`, and a disabled
 reader returns `404`. Unknown, mismatched-run, unpublished, disabled-storage, and
 expired bundles return `404`. Only one artifact download can open its stream at a
-time per replica; opening does not wait for the accounting lock. Temporary
+time per replica; opening waits only briefly for the accounting lock. Temporary
 contention returns `503` with `Retry-After: 1`. The shared operator token grants access to every
 retained artifact; user-level authorization and a browser UI are outside #178.
 Artifact contents may contain secrets; there is no automatic redaction.
