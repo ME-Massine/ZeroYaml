@@ -297,3 +297,11 @@ with 667 tests, zero failures/errors, and 3 opt-in skips. Runner `go test ./...`
 The initial database/Docker checks failed while Docker Desktop was stopped;
 Docker Desktop was started and those checks passed on rerun. `git diff --check`
 passed. No publishing actions were performed.
+
+
+PR #299 follow-up keeps Docker capture on a real artifact directory, protects
+stored output with owner-only permissions, and syncs the archive directory
+before publication. Combined admission reads and bounded durable quota
+reservations reduce database round trips without weakening crash accounting.
+Retry jitter uses the standard cryptographic random source. This is unmerged
+and requires hosted verification and review.

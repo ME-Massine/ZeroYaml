@@ -1,11 +1,14 @@
 package sandbox
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/MohamedMBG/ZeroYaml/runner/internal/joblogs"
@@ -18,17 +21,26 @@ import (
 func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink, reportTimeout time.Duration) *Sandbox {
 	s.artifactReportTimeout = reportTimeout
 	s.artifactCopy = func(ctx context.Context, container, job string) error {
+		// Do not use -L, a trailing slash, or /.: Docker must archive the
+		// leaf itself without resolving a symbolic link at this boundary.
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-		command := exec.CommandContext(ctx, binary, "cp", container+":/workspace/artifacts/.", "-")
+		command := exec.CommandContext(ctx, binary, "cp", container+":/workspace/artifacts", "-")
 		command.Stderr = io.Discard
 		command.WaitDelay = commandWaitDelay
 		writer := &artifactWriter{ctx: ctx, sink: sink, job: job}
-		command.Stdout = writer
+		root := &artifactRootWriter{destination: writer}
+		command.Stdout = root
 		if err := command.Run(); err != nil {
+			if root.err != nil {
+				return root.err
+			}
 			if writer.err != nil {
 				return writer.err
 			}
 			return errors.New("artifact copy failed")
+		}
+		if !root.validated {
+			return errArtifactRoot
 		}
 		if err := writer.flush(); err != nil {
 			return err
@@ -36,6 +48,42 @@ func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink, report
 		return sink.UploadArtifact(ctx, job, writer.offset, nil, true)
 	}
 	return s
+}
+
+var errArtifactRoot = errors.New("artifact root is not a real directory")
+
+// Gate the raw stream before sending any bytes. Docker owns archive generation;
+// only its first logical entry is inspected, and no entry is extracted.
+type artifactRootWriter struct {
+	destination io.Writer
+	prefix      []byte
+	validated   bool
+	err         error
+}
+
+func (w *artifactRootWriter) Write(data []byte) (int, error) {
+	if w.validated {
+		return w.destination.Write(data)
+	}
+	const maxRootHeader = 64 << 10
+	n := min(len(data), maxRootHeader-len(w.prefix))
+	w.prefix = append(w.prefix, data[:n]...)
+	header, err := tar.NewReader(bytes.NewReader(w.prefix)).Next()
+	if (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && len(w.prefix) < maxRootHeader {
+		return n, nil
+	}
+	if err != nil || header.Typeflag != tar.TypeDir || strings.TrimSuffix(header.Name, "/") != "artifacts" || header.Linkname != "" {
+		w.err = errArtifactRoot
+		return 0, w.err
+	}
+	w.validated = true
+	if _, err := w.destination.Write(w.prefix); err != nil {
+		w.err = err
+		return n, err
+	}
+	w.prefix = nil
+	tail, err := w.destination.Write(data[n:])
+	return n + tail, err
 }
 
 type artifactWriter struct {

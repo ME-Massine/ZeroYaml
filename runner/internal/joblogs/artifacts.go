@@ -2,7 +2,8 @@ package joblogs
 
 import (
 	"context"
-	"math/rand/v2"
+	"crypto/rand"
+	"math/big"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -46,7 +47,11 @@ func sendArtifactChunk(ctx context.Context, callTimeout time.Duration, client ru
 		}
 
 		// Jitter concurrent uploaders instead of repeatedly waking them together.
-		delay := backoff/2 + rand.N(backoff/2)
+		jitter, randomErr := rand.Int(rand.Reader, big.NewInt(int64(backoff/2)))
+		if randomErr != nil {
+			return status.Error(codes.Internal, "artifact jitter unavailable")
+		}
+		delay := backoff/2 + time.Duration(jitter.Int64())
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

@@ -136,3 +136,56 @@ func TestArtifactCaptureLogsSkipAndSafeRPCCode(t *testing.T) {
 		t.Fatalf("calls = %d, logs = %s", calls, got)
 	}
 }
+
+func TestArtifactRootGateRejectsNonDirectoryBeforeUploading(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header tar.Header
+		valid  bool
+	}{
+		{"directory", tar.Header{Name: "artifacts/", Typeflag: tar.TypeDir, Mode: 0755}, true},
+		{"link", tar.Header{Name: "artifacts", Typeflag: tar.TypeSymlink, Linkname: "sample"}, false},
+		{"file", tar.Header{Name: "artifacts", Typeflag: tar.TypeReg, Mode: 0644}, false},
+		{"wrong directory", tar.Header{Name: "sample/", Typeflag: tar.TypeDir, Mode: 0755}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw, out bytes.Buffer
+			archive := tar.NewWriter(&raw)
+			if err := archive.WriteHeader(&tc.header); err != nil {
+				t.Fatal(err)
+			}
+			if err := archive.Close(); err != nil {
+				t.Fatal(err)
+			}
+			gate := &artifactRootWriter{destination: &out}
+			for offset := 0; offset < raw.Len(); {
+				end := min(offset+57, raw.Len())
+				n, err := gate.Write(raw.Bytes()[offset:end])
+				if err != nil {
+					if tc.valid || !errors.Is(err, errArtifactRoot) {
+						t.Fatal(err)
+					}
+					break
+				}
+				offset += n
+			}
+			if gate.validated != tc.valid || (tc.valid && !bytes.Equal(raw.Bytes(), out.Bytes())) || (!tc.valid && out.Len() != 0) {
+				t.Fatalf("validated=%v output=%d", gate.validated, out.Len())
+			}
+		})
+	}
+}
+
+func TestDockerExecutionRejectsNonDirectoryArtifactRoot(t *testing.T) {
+	root, revision := newDockerTestRepository(t)
+	for _, command := range []string{"mkdir sample; printf test > sample/result.txt; ln -s sample artifacts", "printf test > artifacts"} {
+		sink := &artifactSinkStub{}
+		executor := New("docker", slog.Default(), nil, 5*time.Second).WithArtifacts("docker", sink, 5*time.Second)
+		spec := newDockerTestSpec(t, root, revision, 2*time.Minute, ".", "sh", "-c", command)
+		result := executor.Run(context.Background(), spec)
+		if result.Outcome != OutcomeSucceeded || sink.complete || len(sink.chunks) != 0 {
+			t.Fatalf("result=%+v chunks=%d complete=%v", result, len(sink.chunks), sink.complete)
+		}
+		assertNoDockerResourcesRemain(t, result.ExecutionID)
+	}
+}

@@ -19,7 +19,7 @@ Control Plane settings (environment variables or corresponding Spring properties
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
-| `ZEROYAML_ARTIFACTS_DIRECTORY` | empty, disabled | Private persistent directory outside the checkout; writable by the service account only |
+| `ZEROYAML_ARTIFACTS_DIRECTORY` | empty, disabled | Persistent POSIX directory outside the checkout; owner-only permissions (0700) |
 | `ZEROYAML_ARTIFACTS_MAX_JOB_BYTES` | `104857600` | Maximum archive bytes per Job |
 | `ZEROYAML_ARTIFACTS_MAX_TOTAL_BYTES` | `1073741824` | Aggregate retained/staged archive bytes |
 | `ZEROYAML_ARTIFACTS_RETENTION_SECONDS` | `604800` | Seven days from first accepted chunk |
@@ -31,9 +31,11 @@ headers and padding; larger server limits do not increase this bound.
 
 Use a persistent volume and back up it and PostgreSQL together. All Control Plane
 replicas must see the same private directory. A PostgreSQL advisory transaction
-lock serializes accounting and file operations across replicas. The service does
-not provision filesystem permissions; deployment must keep the directory private
-and avoid out-of-band file edits. Stop old Control Plane artifact writers before
+lock serializes accounting and file operations across replicas. The service creates missing directories with mode 0700 and rejects a
+configured directory with group/other permissions. Deploy with a private,
+service-owned volume and trusted parent directories. The artifact store requires
+POSIX permissions, directory sync, and reliable advisory file locks; leave it
+disabled on filesystems that do not support these features. Avoid out-of-band file edits. Stop old Control Plane artifact writers before
 upgrading to V10: older writers do not reserve bytes in the new ledger. V10 rejects
 new uploads until the background worker charges existing files. The configured
 database pool must allow at least two connections for a quota reservation,
@@ -44,7 +46,10 @@ in addition to capacity for unrelated Control Plane work.
 Jobs explicitly write selected output below `/workspace/artifacts/`. Collection
 is independent of the command working directory. Docker copies that directory as
 a tar stream after normal command exit (both zero and nonzero), before container
-and workspace removal. No host extraction or archive buffering occurs. The
+and workspace removal. The Runner does not follow the collection-root symlink:
+only an actual directory named `artifacts` is accepted as the first tar entry.
+The tar preserves the `artifacts/` prefix. No host extraction occurs; only a
+bounded header prefix and one transfer chunk are buffered. The
 Control Plane stores opaque bytes under a server-derived UUID filename and never
 extracts or executes entries. Consumers must inspect archives before extraction,
 including any links or filenames produced by an untrusted Job.
@@ -78,7 +83,11 @@ No protobuf numbers or existing lifecycle states change.
 V9 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
 V10 adds a durable aggregate and per-archive charges. An upload reserves any
 additional bytes in a separate commit before writing, while retaining the
-accounting lock. The first chunk also commits its staging metadata before the filesystem
+accounting lock. Full-sized chunks reserve up to 1 MiB at a time, clipped by the
+per-Job and aggregate quotas. Later chunks inside that reservation do not need
+another reservation transaction. Admission reads ownership, offset and quota in
+one snapshot after acquiring the lock. Publication syncs both the file and
+archive directory before committing metadata and releasing unused reservation. The first chunk also commits its staging metadata before the filesystem
 write, so brief foreign-key checks do not hold job or run locks across fsync.
 Admission reads the ledger and does not scan the volume.
 The reaper releases excess charge only after truncating a rolled-back tail or

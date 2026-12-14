@@ -17,10 +17,6 @@ final class ArtifactDiskQuota {
         return jdbc.sql("SELECT initialized FROM job_artifact_disk_quota WHERE singleton").query(Boolean.class).single();
     }
 
-    long usedBytes() {
-        return jdbc.sql("SELECT used_bytes FROM job_artifact_disk_quota WHERE singleton").query(Long.class).single();
-    }
-
     long charge(UUID job) {
         return jdbc.sql("SELECT size_bytes FROM job_artifact_disk_charge WHERE job_id = :job")
                 .param("job", job).query(Long.class).optional().orElse(0L);

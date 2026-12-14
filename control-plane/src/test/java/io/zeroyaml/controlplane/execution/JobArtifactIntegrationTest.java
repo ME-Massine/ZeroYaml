@@ -75,6 +75,53 @@ class JobArtifactIntegrationTest {
         return jdbc.sql("SELECT used_bytes FROM job_artifact_disk_quota WHERE singleton").query(Long.class).single();
     }
 
+    @Test void reservesBeforeWritingAndReusesHeadroomAcrossChunks() throws Exception {
+        var manager = spy(transactions);
+        var large = new JobArtifactStore(jdbc, manager, directory.toString(), 2L << 20, 3L << 20, 604800);
+        byte[] chunk = new byte[64 << 10];
+        for (int i = 0; i < 3; i++) {
+            large.put(job, "runner", "instance", (long) i * chunk.length, chunk, false);
+            assertEquals(1L << 20, chargedBytes());
+        }
+        // Three append transactions, but only one independent durable reservation.
+        verify(manager, times(4)).getTransaction(any());
+        long published = 3L * chunk.length;
+        large.put(job, "runner", "instance", published, new byte[0], true);
+        assertEquals(published, chargedBytes());
+        try (var input = large.open(run, job)) {
+            assertNotNull(input);
+            assertEquals(published, input.readAllBytes().length);
+        }
+    }
+
+    @Test void publicationFailsClosedWhenDirectorySyncFails() throws Exception {
+        var guarded = spy(store);
+        guarded.put(job, "runner", "instance", 0, new byte[]{1}, false);
+        verify(guarded, never()).syncDirectory(any());
+        doThrow(new java.io.IOException("synthetic directory sync failure")).when(guarded).syncDirectory(any());
+        assertEquals(Status.Code.INTERNAL, assertThrows(StatusRuntimeException.class,
+                () -> guarded.put(job, "runner", "instance", 1, new byte[0], true)).getStatus().getCode());
+        assertNull(store.open(run, job));
+        assertEquals(1L, chargedBytes());
+        store.put(job, "runner", "instance", 1, new byte[0], true);
+        try (var input = store.open(run, job)) {
+            assertNotNull(input);
+            assertEquals(1, input.read());
+        }
+    }
+
+    @Test void createsPrivateDirectoryAndRejectsSharedPermissions() throws Exception {
+        var nested = directory.resolve("new").resolve("artifacts");
+        new JobArtifactStore(jdbc, transactions, nested.toString(), 8, 12, 604800);
+        assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"),
+                Files.getPosixFilePermissions(nested));
+        var shared = java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-x---");
+        Files.setPosixFilePermissions(nested, shared);
+        assertThrows(IllegalStateException.class,
+                () -> new JobArtifactStore(jdbc, transactions, nested.toString(), 8, 12, 604800));
+        assertEquals(shared, Files.getPosixFilePermissions(nested));
+    }
+
     @Test void uploadsOverGrpcAndDownloadsOnlyPublishedRunScopedBytesAfterRestart() throws Exception {
         var name=InProcessServerBuilder.generateName();
         var server=InProcessServerBuilder.forName(name).directExecutor().addService(ServerInterceptors.intercept(
