@@ -82,6 +82,7 @@ const (
 	envJobLogsCertificate  = "ZEROYAML_JOB_LOGS_CERTIFICATE"
 	envJobLogsPrivateKey   = "ZEROYAML_JOB_LOGS_PRIVATE_KEY"
 	envJobLogsCA           = "ZEROYAML_JOB_LOGS_CA"
+	envJobArtifactsEnabled = "ZEROYAML_JOB_ARTIFACTS_ENABLED"
 )
 
 // Config contains startup configuration for the Runner process.
@@ -90,6 +91,8 @@ type Config struct {
 	CancellationKey string
 	// JobLogs configures optional authenticated output delivery.
 	JobLogs joblogs.Endpoint
+	// JobArtifactsEnabled enables collection through the authenticated output endpoint.
+	JobArtifactsEnabled bool
 
 	GRPCAddress string
 	RunnerID    string
@@ -170,8 +173,18 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	artifactsEnabled := false
+	switch os.Getenv(envJobArtifactsEnabled) {
+	case "", "false":
+	case "true":
+		artifactsEnabled = true
+	default:
+		return Config{}, fmt.Errorf("%s must be true or false", envJobArtifactsEnabled)
+	}
+
 	cfg := Config{
-		CancellationKey: os.Getenv("ZEROYAML_JOB_CANCELLATION_KEY"),
+		JobArtifactsEnabled: artifactsEnabled,
+		CancellationKey:     os.Getenv("ZEROYAML_JOB_CANCELLATION_KEY"),
 		JobLogs: joblogs.Endpoint{
 			Address:     valueFromEnv(envJobLogsAddress, ""),
 			Certificate: valueFromEnv(envJobLogsCertificate, ""),
@@ -260,6 +273,9 @@ func (c Config) Validate() error {
 func (c Config) validateJobLogs() error {
 	logs := c.JobLogs
 	if logs == (joblogs.Endpoint{}) {
+		if c.JobArtifactsEnabled {
+			return fmt.Errorf("%s requires the mTLS job log endpoint (%s, %s, %s, and %s)", envJobArtifactsEnabled, envJobLogsAddress, envJobLogsCertificate, envJobLogsPrivateKey, envJobLogsCA)
+		}
 		return nil
 	}
 

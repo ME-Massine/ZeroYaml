@@ -110,10 +110,7 @@ func run() error {
 	// the signal rather than within the RPC drain plus an unbounded wait on
 	// container cleanup and status reporting.
 	executionSandbox := sandbox.New(dockerBinary, logger, logSink, cfg.ShutdownTimeout)
-	if value := os.Getenv("ZEROYAML_JOB_ARTIFACTS_ENABLED"); value != "" && value != "false" {
-		if value != "true" || logReporter == nil {
-			return fmt.Errorf("artifact capture requires true and configured mTLS output delivery")
-		}
+	if cfg.JobArtifactsEnabled {
 		executionSandbox.WithArtifacts(dockerBinary, logReporter, cfg.StatusReportTimeout)
 	}
 	dispatcher := jobexecution.NewDispatcher(

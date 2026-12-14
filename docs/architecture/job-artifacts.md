@@ -25,8 +25,8 @@ Control Plane settings (environment variables or corresponding Spring properties
 | `ZEROYAML_ARTIFACTS_RETENTION_SECONDS` | `604800` | Seven days from first accepted chunk |
 
 Set `ZEROYAML_JOB_ARTIFACTS_ENABLED=true` on the Runner after deploying the new
-Control Plane. This requires configured mTLS log delivery. Invalid flag values
-fail startup. The Runner enforces its own 100 MiB upper bound, including tar
+Control Plane. This requires configured mTLS log delivery. Invalid flag values and missing mTLS configuration fail before Runner
+registration. The Runner enforces its own 100 MiB upper bound, including tar
 headers and padding; larger server limits do not increase this bound.
 
 Use a persistent volume and back up it and PostgreSQL together. All Control Plane
@@ -62,14 +62,16 @@ more than 85 seconds remaining at command exit (two 30-second removals, three
 report). Configure both the job and pipeline deadlines to leave this reserve
 plus the expected command and capture time. The Runner warns when the reserve
 leaves no time to capture. It also skips after timeout, cancellation, checkout
-failure, or Runner shutdown. Missing directories, oversize output, or delivery
-failures preserve the command outcome. Delivery warnings include the gRPC status
+failure, or Runner shutdown. A missing directory is normal and is not warned
+about. Rejected roots, oversize output, Docker failures, and upload failures
+are logged with bounded, stable diagnostics and preserve the command outcome. Delivery warnings include the gRPC status
 code without logging the remote message or archive content. Cleanup always
 follows collection. No automatic retry occurs after a write or an ambiguous
 failure; a failed upload never becomes downloadable. When the server explicitly
 rejects a chunk before writing due to contention, the Runner retries that same
 chunk with capped jittered backoff until the capture deadline. Individual RPCs
-remain bounded by the configured status-report call timeout.
+remain bounded by the configured status-report call timeout. After Docker exits,
+stream draining continues within the capture deadline before the Runner publishes.
 
 `JobArtifactService.PutArtifact` in `artifact.proto` accepts sequential chunks at
 an exact byte offset and a separate empty completion marker. The assignment must
@@ -142,7 +144,8 @@ Artifact contents may contain secrets; there is no automatic redaction.
 
 ## Verification
 
-`JobArtifactIntegrationTest` exercises PostgreSQL migrations, filesystem recovery,
+`JobArtifactIntegrationTest` runs on POSIX test hosts (skipped on Windows) and
+exercises PostgreSQL migrations, filesystem recovery,
 gRPC upload, authenticated HTTP download, restart persistence, publication,
 attribution, offsets, retention, and size limits. Runner unit tests cover byte
 preservation, bounds, and send failures. The opt-in real-Docker regression

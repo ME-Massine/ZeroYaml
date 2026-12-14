@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -187,5 +189,114 @@ func TestDockerExecutionRejectsNonDirectoryArtifactRoot(t *testing.T) {
 			t.Fatalf("result=%+v chunks=%d complete=%v", result, len(sink.chunks), sink.complete)
 		}
 		assertNoDockerResourcesRemain(t, result.ExecutionID)
+	}
+}
+
+type artifactSinkFunc func(context.Context, string, int64, []byte, bool) error
+
+func (f artifactSinkFunc) UploadArtifact(ctx context.Context, job string, offset int64, data []byte, complete bool) error {
+	return f(ctx, job, offset, data, complete)
+}
+
+// A real subprocess writes one complete upload chunk and a little more,
+// then exits. The unread tail fits in the pipe while the sink is occupied.
+func TestArtifactCopyProcess(t *testing.T) {
+	switch os.Getenv("ZEROYAML_TEST_ARTIFACT_COPY") {
+	case "archive":
+		if _, err := os.Stdout.Write(testArtifactArchive(t)); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	case "stall":
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	case "missing":
+		_, _ = io.WriteString(os.Stderr, "Error response from daemon: Could not find the file /workspace/artifacts in container example")
+		os.Exit(1)
+	}
+}
+
+func testArtifactArchive(t *testing.T) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	archive := tar.NewWriter(&raw)
+	payload := bytes.Repeat([]byte{42}, 63<<10)
+	for _, header := range []*tar.Header{
+		{Name: "artifacts/", Mode: 0755, Typeflag: tar.TypeDir},
+		{Name: "artifacts/result", Mode: 0644, Typeflag: tar.TypeReg, Size: int64(len(payload))},
+	} {
+		if err := archive.WriteHeader(header); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := archive.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return raw.Bytes()
+}
+
+func artifactTestCommand(ctx context.Context, mode string) *exec.Cmd {
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestArtifactCopyProcess$")
+	command.Env = append(os.Environ(), "ZEROYAML_TEST_ARTIFACT_COPY="+mode)
+	command.WaitDelay = commandWaitDelay
+	return command
+}
+
+func TestArtifactCopyDrainsSlowSinkAfterProcessExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var data bytes.Buffer
+	complete := false
+	sink := artifactSinkFunc(func(ctx context.Context, _ string, offset int64, chunk []byte, published bool) error {
+		if data.Len() == 0 && !published {
+			timer := time.NewTimer(commandWaitDelay + 300*time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if offset != int64(data.Len()) || complete {
+			t.Fatalf("offset=%d complete=%v", offset, complete)
+		}
+		complete = published
+		_, err := data.Write(chunk)
+		return err
+	})
+	err := copyArtifact(ctx, func(ctx context.Context) *exec.Cmd { return artifactTestCommand(ctx, "archive") }, sink, "job")
+	if err != nil || !complete || !bytes.Equal(data.Bytes(), testArtifactArchive(t)) {
+		t.Fatalf("copy err=%v complete=%v bytes=%d", err, complete, data.Len())
+	}
+}
+
+func TestArtifactCopyMissingDirectoryIsNotWarned(t *testing.T) {
+	var logs bytes.Buffer
+	s := New("docker", slog.New(slog.NewTextHandler(&logs, nil)), nil, 5*time.Second)
+	// Use the real process entry point without a shortened job deadline,
+	// which would skip the capture before Docker is called.
+	s.artifactCopy = func(ctx context.Context, _, job string) error {
+		err := copyArtifact(ctx, func(ctx context.Context) *exec.Cmd { return artifactTestCommand(ctx, "missing") }, &artifactSinkStub{}, job)
+		if !errors.Is(err, errArtifactMissing) {
+			t.Fatalf("missing directory: %v", err)
+		}
+		return err
+	}
+	s.collectArtifacts(context.Background(), "container", "job")
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected log: %s", logs.String())
+	}
+}
+
+func TestArtifactCopyCancelsStalledStdout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	sink := &artifactSinkStub{}
+	err := copyArtifact(ctx, func(ctx context.Context) *exec.Cmd { return artifactTestCommand(ctx, "stall") }, sink, "job")
+	if !errors.Is(err, context.DeadlineExceeded) || sink.complete || len(sink.chunks) != 0 {
+		t.Fatalf("err=%v complete=%v chunks=%d", err, sink.complete, len(sink.chunks))
 	}
 }

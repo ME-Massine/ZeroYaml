@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -21,36 +22,88 @@ import (
 func (s *Sandbox) WithArtifacts(binary string, sink joblogs.ArtifactSink, reportTimeout time.Duration) *Sandbox {
 	s.artifactReportTimeout = reportTimeout
 	s.artifactCopy = func(ctx context.Context, container, job string) error {
-		// Do not use -L, a trailing slash, or /.: Docker must archive the
-		// leaf itself without resolving a symbolic link at this boundary.
-		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-		command := exec.CommandContext(ctx, binary, "cp", container+":/workspace/artifacts", "-")
-		command.Stderr = io.Discard
-		command.WaitDelay = commandWaitDelay
-		writer := &artifactWriter{ctx: ctx, sink: sink, job: job}
-		root := &artifactRootWriter{destination: writer}
-		command.Stdout = root
-		if err := command.Run(); err != nil {
-			if root.err != nil {
-				return root.err
-			}
-			if writer.err != nil {
-				return writer.err
-			}
-			return errors.New("artifact copy failed")
-		}
-		if !root.validated {
-			return errArtifactRoot
-		}
-		if err := writer.flush(); err != nil {
-			return err
-		}
-		return sink.UploadArtifact(ctx, job, writer.offset, nil, true)
+		return copyArtifact(ctx, func(copyCtx context.Context) *exec.Cmd {
+			// Do not use -L, a trailing slash, or /.: Docker must archive the
+			// leaf itself without resolving a symbolic link at this boundary.
+			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+			command := exec.CommandContext(copyCtx, binary, "cp", container+":/workspace/artifacts", "-")
+			command.WaitDelay = commandWaitDelay
+			return command
+		}, sink, job)
 	}
 	return s
 }
 
-var errArtifactRoot = errors.New("artifact root is not a real directory")
+var (
+	errArtifactRoot     = errors.New("artifact root is not a real directory")
+	errArtifactMissing  = errors.New("no artifact directory")
+	errArtifactTooLarge = errors.New("artifact size limit exceeded")
+	errArtifactDocker   = errors.New("Docker artifact copy failed")
+)
+
+func copyArtifact(ctx context.Context, newCommand func(context.Context) *exec.Cmd, sink joblogs.ArtifactSink, job string) error {
+	copyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	command := newCommand(copyCtx)
+	var stderr artifactCopyStderr
+	command.Stderr = &stderr
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return errArtifactDocker
+	}
+	if err := command.Start(); err != nil {
+		return errArtifactDocker
+	}
+	// Drain stdout before calling Wait. Otherwise WaitDelay can cut off a
+	// valid upload just because Docker finished producing bytes before the
+	// sink accepted them. Closing on cancellation also unblocks a pipe read.
+	stopClose := context.AfterFunc(copyCtx, func() { _ = stdout.Close() })
+	defer stopClose()
+	writer := &artifactWriter{ctx: copyCtx, sink: sink, job: job}
+	root := &artifactRootWriter{destination: writer}
+	_, copyErr := io.Copy(root, stdout)
+	if copyErr != nil {
+		cancel()
+	}
+	waitErr := command.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if copyErr != nil {
+		if errors.Is(copyErr, io.ErrClosedPipe) || errors.Is(copyErr, os.ErrClosed) {
+			return errArtifactDocker
+		}
+		return copyErr
+	}
+	if waitErr != nil {
+		if !root.validated && stderr.missingDirectory() {
+			return errArtifactMissing
+		}
+		return errArtifactDocker
+	}
+	if !root.validated {
+		return errArtifactRoot
+	}
+	if err := writer.flush(); err != nil {
+		return err
+	}
+	return sink.UploadArtifact(copyCtx, job, writer.offset, nil, true)
+}
+
+// Docker diagnostics are bounded and never logged; only the specific missing
+// source message is recognized as the normal "no artifacts" case.
+type artifactCopyStderr struct{ prefix []byte }
+
+func (w *artifactCopyStderr) Write(data []byte) (int, error) {
+	const maxDiagnostic = 4096
+	n := min(len(data), maxDiagnostic-len(w.prefix))
+	w.prefix = append(w.prefix, data[:n]...)
+	return len(data), nil
+}
+
+func (w *artifactCopyStderr) missingDirectory() bool {
+	return strings.Contains(strings.ToLower(string(w.prefix)), "could not find the file /workspace/artifacts in container")
+}
 
 // Gate the raw stream before sending any bytes. Docker owns archive generation;
 // only its first logical entry is inspected, and no entry is extracted.
@@ -58,7 +111,6 @@ type artifactRootWriter struct {
 	destination io.Writer
 	prefix      []byte
 	validated   bool
-	err         error
 }
 
 func (w *artifactRootWriter) Write(data []byte) (int, error) {
@@ -73,12 +125,10 @@ func (w *artifactRootWriter) Write(data []byte) (int, error) {
 		return n, nil
 	}
 	if err != nil || header.Typeflag != tar.TypeDir || strings.TrimSuffix(header.Name, "/") != "artifacts" || header.Linkname != "" {
-		w.err = errArtifactRoot
-		return 0, w.err
+		return 0, errArtifactRoot
 	}
 	w.validated = true
 	if _, err := w.destination.Write(w.prefix); err != nil {
-		w.err = err
 		return n, err
 	}
 	w.prefix = nil
@@ -92,7 +142,6 @@ type artifactWriter struct {
 	job     string
 	offset  int64
 	pending []byte
-	err     error
 }
 
 func (w *artifactWriter) flush() error {
@@ -100,7 +149,6 @@ func (w *artifactWriter) flush() error {
 		return nil
 	}
 	if err := w.sink.UploadArtifact(w.ctx, w.job, w.offset, w.pending, false); err != nil {
-		w.err = err
 		return err
 	}
 	w.offset += int64(len(w.pending))
@@ -112,8 +160,7 @@ func (w *artifactWriter) Write(data []byte) (int, error) {
 	for len(data) > 0 {
 		n := min(len(data), 65536-len(w.pending))
 		if w.offset+int64(len(w.pending))+int64(n) > 100<<20 {
-			w.err = errors.New("artifact size limit exceeded")
-			return written, w.err
+			return written, errArtifactTooLarge
 		}
 		w.pending = append(w.pending, data[:n]...)
 		written += n
@@ -154,14 +201,25 @@ func (s *Sandbox) collectArtifacts(ctx context.Context, container, job string) {
 	}
 	captureCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	if err := s.artifactCopy(captureCtx, container, job); err != nil {
+	if err := s.artifactCopy(captureCtx, container, job); err != nil && !errors.Is(err, errArtifactMissing) {
 		fields := []any{slog.String("job_id", job)}
 		if st, ok := status.FromError(err); ok {
 			// Log the stable code, not the remote message or Docker output.
 			fields = append(fields, slog.String("grpc_code", st.Code().String()))
 			s.logger.WarnContext(ctx, "job artifact upload failed", fields...)
 		} else {
-			s.logger.WarnContext(ctx, "job artifact copy failed", fields...)
+			reason := "docker_copy_failed"
+			switch {
+			case errors.Is(err, errArtifactRoot):
+				reason = "invalid_artifact_root"
+			case errors.Is(err, errArtifactTooLarge):
+				reason = "archive_size_limit"
+			case errors.Is(err, context.DeadlineExceeded):
+				reason = "capture_deadline"
+			case errors.Is(err, context.Canceled):
+				reason = "capture_cancelled"
+			}
+			s.logger.WarnContext(ctx, "job artifact copy failed", append(fields, slog.String("reason", reason))...)
 		}
 	}
 }

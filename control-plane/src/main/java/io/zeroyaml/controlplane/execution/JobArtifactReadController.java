@@ -70,7 +70,7 @@ class JobArtifactReadController {
 	}
 
 	@GetMapping(PATH)
-	ResponseEntity<org.springframework.core.io.InputStreamResource> read(@PathVariable String jobId, @PathVariable long runId,
+	ResponseEntity<org.springframework.core.io.InputStreamResource> read(@PathVariable String jobId, @PathVariable String runId,
 			@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String authorization,
 			HttpServletRequest request) {
 		if (tokenDigest == null) {
@@ -85,14 +85,16 @@ class JobArtifactReadController {
 			return ResponseEntity.status(HttpStatus.UNAUTHORIZED).header(HttpHeaders.WWW_AUTHENTICATE, "Bearer").build();
 		}
 		JobId id;
+		long run;
 		try {
+			run = Long.parseLong(runId);
 			id = new JobId(UUID.fromString(jobId));
 		} catch (IllegalArgumentException exception) {
 			return ResponseEntity.badRequest().build();
 		}
 		java.io.InputStream records;
 		try {
-			records = artifacts.open(runId, id.value());
+			records = artifacts.open(run, id.value());
 		} catch (JobArtifactStore.DownloadBusy busy) {
 			return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
 					.header(HttpHeaders.RETRY_AFTER, "1").build();
@@ -100,11 +102,12 @@ class JobArtifactReadController {
 		if (records == null) {
 			return ResponseEntity.notFound().build();
 		}
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
-                .header(HttpHeaders.CONTENT_TYPE, "application/x-tar")
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=artifacts.tar")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(new org.springframework.core.io.InputStreamResource(records));
+		log.info("Serving Job artifact for runId={} jobId={}", run, id.value());
+		return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+				.header(HttpHeaders.CONTENT_TYPE, "application/x-tar")
+				.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=artifacts.tar")
+				.header("X-Content-Type-Options", "nosniff")
+				.body(new org.springframework.core.io.InputStreamResource(records));
 	}
 
 	/**

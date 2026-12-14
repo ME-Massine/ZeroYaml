@@ -198,6 +198,8 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 - Issue #171, run cancellation, timeouts, and retries, merged through PR #290. V5 persists run outcomes and stop requests. V6 backfills terminal runs and adds a persisted cancellation cooldown. The operator API can stop active work over an authenticated Runner RPC. Job and run deadlines bound execution. The Control Plane retries explicit transient Runner refusals with persisted backoff and attempt limits, and settles ambiguous dispatches after the deadline and cleanup grace. See [Pipeline orchestration](./architecture/pipeline-orchestration.md#run-deadlines-cancellation-and-retries).
   - PR #290 passed the Runner, Control Plane, progress-file, phase-gate, secret-scan, and static-analysis checks.
 
+- Issue #175 merged through PR #296. The v1 run summary includes trigger, commit, duration, and ordered Job outcomes; V7 records the trigger.
+
 ## In progress
 
 - Issue #178: local implementation on `feat/issue-178-job-artifacts` adds opt-in
@@ -221,9 +223,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   regression passed. The working-tree Maven attempt hit the previously documented
   editor/generated-class interference. Required remote checks and two approvals
   remain pending.
-- Other Phase 4 work remains tracked separately. Issue #176 has
-  an open pull request and are outside this branch.
-- Issue #175 is merged through PR #296. The v1 run summary includes trigger, commit, duration, and ordered Job outcomes; V7 records the trigger.
+- Issue #176 is tracked separately in open PR #297 and is outside the #299 branch.
 
 ## Roadmap
 
@@ -305,3 +305,9 @@ before publication. Combined admission reads and bounded durable quota
 reservations reduce database round trips without weakening crash accounting.
 Retry jitter uses the standard cryptographic random source. This is unmerged
 and requires hosted verification and review.
+
+PR #299 review follow-up drains Docker output within the capture budget before
+waiting for process exit, validates artifact enablement and mTLS settings before
+Runner registration, and skips POSIX artifact integration tests on Windows. The
+download route validates IDs only after HTTPS and token checks. The proposed
+Flyway merge order above still requires maintainer agreement.

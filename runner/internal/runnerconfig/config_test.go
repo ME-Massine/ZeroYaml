@@ -446,3 +446,40 @@ func TestCancellationKeyValidation(t *testing.T) {
 		t.Fatalf("disabled cancellation: %v", err)
 	}
 }
+
+func TestLoadValidatesArtifactsBeforeStartup(t *testing.T) {
+	for _, tt := range []struct {
+		name, flag string
+		tls        bool
+		wantError  string
+	}{
+		{name: "unset"},
+		{name: "disabled", flag: "false"},
+		{name: "invalid", flag: "yes", wantError: "must be true or false"},
+		{name: "missing mTLS", flag: "true", wantError: "requires the mTLS job log endpoint"},
+		{name: "enabled", flag: "true", tls: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, name := range []string{envJobLogsAddress, envJobLogsCertificate, envJobLogsPrivateKey, envJobLogsCA} {
+				unsetForTest(t, name)
+			}
+			t.Setenv(envJobArtifactsEnabled, tt.flag)
+			if tt.tls {
+				t.Setenv(envJobLogsAddress, "localhost:50053")
+				t.Setenv(envJobLogsCertificate, "runner.pem")
+				t.Setenv(envJobLogsPrivateKey, "runner-key.pem")
+				t.Setenv(envJobLogsCA, "ca.pem")
+			}
+			cfg, err := Load()
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), envJobArtifactsEnabled) || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("Load error = %v, want %q", err, tt.wantError)
+				}
+				return
+			}
+			if err != nil || cfg.JobArtifactsEnabled != tt.tls {
+				t.Fatalf("enabled=%v, err=%v", cfg.JobArtifactsEnabled, err)
+			}
+		})
+	}
+}
