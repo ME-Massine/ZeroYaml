@@ -37,11 +37,13 @@ read, write, and traverse it. Deploy with a private,
 service-owned volume and trusted parent directories. The artifact store requires
 POSIX permissions, directory sync, and reliable advisory file locks; leave it
 disabled on filesystems that do not support these features. Avoid out-of-band file edits. Stop old Control Plane artifact writers before
-upgrading to V10: older writers do not reserve bytes in the new ledger. V10 rejects
+upgrading to V9: older writers do not reserve bytes in the new ledger. V9 rejects
 new uploads until the background worker charges existing files. The configured
-Hikari pool must allow at least two connections for a quota reservation.
-Startup rejects `spring.datasource.hikari.maximum-pool-size=1` when artifacts
-are enabled. Size the pool for unrelated Control Plane work as well.
+upload borrows one pooled connection and holds a PostgreSQL session advisory
+lock across separately committed reservation and publication transactions.
+It never borrows a second connection while holding that lock. The session lock
+is explicitly released before returning the connection; failed unlocks abort
+that connection. Reaper accounting lock waits are bounded to 100 ms.
 
 ## Capture and publication
 
@@ -85,8 +87,8 @@ retryable status. Old servers return
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 
-V9 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
-V10 adds a durable aggregate and per-archive charges. An upload reserves any
+V8 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
+V9 adds a durable aggregate and per-archive charges. An upload reserves any
 additional bytes in a separate commit before writing, while retaining the
 accounting lock. Full-sized chunks reserve up to 1 MiB at a time, clipped by the
 per-Job and aggregate quotas. Later chunks inside that reservation do not need
@@ -122,14 +124,14 @@ from before the artifact migrations; do not edit Flyway history in place.
 
 ### Migration sequencing for open PRs
 
-The proposed merge order is [#297](https://github.com/MohamedMBG/ZeroYaml/pull/297)
-(logs, V8), [#299](https://github.com/MohamedMBG/ZeroYaml/pull/299) (artifacts,
-V9–V10), then [#300](https://github.com/MohamedMBG/ZeroYaml/pull/300) (check runs,
-to be renumbered to V11 by its owner). Recheck the versions on the target branch
-before merging; if the order changes, renumber unmerged migrations to the next
-free versions before deployment. Disposable development databases that applied
-earlier, unmerged V8/V9 artifact migrations need a fresh database before testing
-these versions. Never renumber migrations already applied in a shared environment.
+Main currently ends at V7. This PR takes the next free versions, V8 and V9,
+so it can deploy directly onto main without relying on another open PR.
+[#297](https://github.com/MohamedMBG/ZeroYaml/pull/297) and
+[#300](https://github.com/MohamedMBG/ZeroYaml/pull/300) must rebase and choose
+versions above V9 after this PR merges. Recheck main before merge; never
+renumber migrations already applied in a shared environment. Disposable
+local databases that applied this branch's former V9/V10 migrations must be
+restored from a pre-artifact backup before testing the new numbering.
 
 ## Download
 
@@ -166,3 +168,11 @@ Pop-Location
 ```
 
 PR #299 review: staged uploads expire after five minutes of inactivity. Active downloads hold shared filesystem locks; expiry retains their files and quota until the last stream closes, including across replicas. The shared volume must support advisory file locks. One artifact handler at a time reserves seven listener workers for logs. Chunks are filled to 64 KiB before each RPC, with only the final chunk shorter.
+
+Downloads have a five-minute total lease and a 30-second idle lease, checked
+independently every second. Progress refreshes only the idle timer. An expired
+stream is closed even when the servlet is blocked writing to a client, releasing
+its share of the file lock; remaining readers keep their own leases. Reclamation
+can then run on the next sweep. The client may see a truncated response when its
+lease expires, and must download again. These bounds limit retention extensions
+from a stalled client; they do not bound a filesystem operation stalled in the OS.

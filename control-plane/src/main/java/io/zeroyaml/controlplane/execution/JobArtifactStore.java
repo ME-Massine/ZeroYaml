@@ -27,7 +27,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
 
-import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -36,7 +35,6 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import io.grpc.Status;
 
 /** Persistent opaque bundles. A database lock serializes filesystem accounting across requests.
@@ -52,7 +50,7 @@ class JobArtifactStore {
 	private static final Set<PosixFilePermission> PRIVATE_MODE = PosixFilePermissions.fromString("rwx------");
 	private final JdbcClient jdbc;
 	private final TransactionTemplate transaction;
-	private final TransactionTemplate quotaReservation;
+	private final DataSource dataSource;
 	private final ArtifactDiskQuota quota;
 	private final Semaphore downloadAdmission = new Semaphore(1);
 	private final Path root;
@@ -67,8 +65,7 @@ class JobArtifactStore {
 			@Value("${zeroyaml.artifacts.retention-seconds:604800}") long retentionSeconds) throws IOException {
 		this.jdbc = jdbc;
 		this.transaction = new TransactionTemplate(transactions);
-		this.quotaReservation = new TransactionTemplate(transactions);
-		this.quotaReservation.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+		this.dataSource = dataSource;
 		this.quota = new ArtifactDiskQuota(jdbc);
 		var configuredRoot = directory.isBlank() ? null : Path.of(directory).toAbsolutePath().normalize();
 		this.maxJob = maxJob;
@@ -76,10 +73,6 @@ class JobArtifactStore {
 		this.retentionSeconds = retentionSeconds;
 		if (maxJob < 1 || maxTotal < maxJob || retentionSeconds < 1) {
 			throw new IllegalStateException("Artifact limits must be positive; total must cover one Job");
-		}
-		// Hikari returns -1 before initialization when using its default (10).
-		if (configuredRoot != null && dataSource instanceof HikariDataSource pool && pool.getMaximumPoolSize() == 1) {
-			throw new IllegalStateException("Artifact storage requires spring.datasource.hikari.maximum-pool-size >= 2");
 		}
 		this.root = configuredRoot == null ? null : privateRoot(configuredRoot);
 	}
@@ -121,92 +114,114 @@ class JobArtifactStore {
 		if (!enabled()) { throw Status.UNIMPLEMENTED.asRuntimeException(); }
 		if (offset < 0 || content.length > CHUNK_BYTES || (complete && content.length != 0)
 				|| (!complete && content.length == 0)) { throw Status.INVALID_ARGUMENT.asRuntimeException(); }
-		transaction.executeWithoutResult(tx -> {
-			// A busy replica or reaper has not admitted this request. Only
-			// this specific pre-mutation result is safe for the Runner to retry.
-			if (!jdbc.sql("SELECT pg_try_advisory_xact_lock(178178)").query(Boolean.class).single()) {
+		// One pooled connection owns a session lock across separately committed
+		// reservation and publication transactions. No second connection is borrowed.
+		try (var connection = dataSource.getConnection()) {
+			var single = new org.springframework.jdbc.datasource.SingleConnectionDataSource(connection, true);
+			var jdbc = JdbcClient.create(single);
+			var quota = new ArtifactDiskQuota(jdbc);
+			var uploadTransaction = new TransactionTemplate(uploadManager(single));
+			if (!jdbc.sql("SELECT pg_try_advisory_lock(178178)").query(Boolean.class).single()) {
 				throw new UploadBusy();
 			}
-			var state = uploadState(job);
-			if (!state.initialized()) {
-				throw Status.UNAVAILABLE.withDescription("Artifact quota inventory is not ready").asRuntimeException();
-			}
-			var owner = state.owner();
-			if (owner == null) { throw Status.NOT_FOUND.asRuntimeException(); }
-			if (!Set.of("QUEUED", "RUNNING").contains(owner.status()) || owner.run() == null || !runner.equals(owner.runner()) || !instance.equals(owner.instance())) {
-				throw Status.PERMISSION_DENIED.asRuntimeException();
-			}
-			var upload = state.artifact();
-			boolean first = upload == null;
-			if (first) {
-				if (offset != 0 || complete) { throw Status.FAILED_PRECONDITION.asRuntimeException(); }
-				long count = jdbc.sql("SELECT COUNT(*) FROM job_artifact").query(Long.class).single();
-				if (count >= BUNDLE_LIMIT) {
-					throw Status.RESOURCE_EXHAUSTED.withDescription("Artifact bundle count limit reached").asRuntimeException();
-				}
-			} else if (upload.expired() || upload.complete() || upload.size() != offset) {
-				throw Status.FAILED_PRECONDITION.asRuntimeException();
-			}
-			if (offset > maxJob - content.length) {
-				throw Status.RESOURCE_EXHAUSTED.withDescription("Job artifact byte quota exceeded").asRuntimeException();
-			}
-			long nextBytes = offset + content.length;
-			long priorCharge = state.charge();
-			long capacity = maxTotal - (state.usedBytes() - priorCharge);
-			if (nextBytes > capacity) {
-				throw Status.RESOURCE_EXHAUSTED.withDescription("Aggregate artifact byte quota exceeded").asRuntimeException();
-			}
-			long reservedBytes = nextBytes <= priorCharge ? priorCharge
-					: content.length == CHUNK_BYTES
-							? nextBytes + Math.min(RESERVATION_BYTES - CHUNK_BYTES, Math.min(maxJob, capacity) - nextBytes)
-							: nextBytes;
-			if (first || reservedBytes > priorCharge) {
-				// Durably reserve capacity before touching disk, amortizing the separate
-				// transaction across full chunks. Initial metadata commits in the same
-				// transaction; its FK locks cannot span fsync.
-				quotaReservation.executeWithoutResult(tx2 -> {
-					if (first) {
-						jdbc.sql("INSERT INTO job_artifact(job_id, run_id, size_bytes, complete, expires_at) VALUES (:id,:run,0,false,:expiry)")
-								.param("id", job).param("run", owner.run())
-								.param("expiry", java.sql.Timestamp.from(Instant.now().plusSeconds(retentionSeconds))).update();
-					}
-					quota.setCharge(job, priorCharge, reservedBytes);
-				});
-			}
-			var path = path(job);
 			try {
-				// A rolled-back append is truncated on the next request. Never expose staging bytes.
-				if (Files.isSymbolicLink(path) || ((offset > 0 || complete) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))) {
-					throw new IOException("Invalid or missing artifact path");
+				var state = uploadState(jdbc, job);
+				if (!state.initialized()) {
+					throw Status.UNAVAILABLE.withDescription("Artifact quota inventory is not ready").asRuntimeException();
 				}
-				try (var file = new RandomAccessFile(path.toFile(), "rw")) {
-					if (file.length() < offset) { throw new IOException("artifact bytes missing"); }
-					if (file.length() != offset) { file.setLength(offset); }
-					if (!complete) {
-						file.seek(offset);
-						file.write(content);
+				var owner = state.owner();
+				if (owner == null) { throw Status.NOT_FOUND.asRuntimeException(); }
+				if (!Set.of("QUEUED", "RUNNING").contains(owner.status()) || owner.run() == null || !runner.equals(owner.runner()) || !instance.equals(owner.instance())) {
+					throw Status.PERMISSION_DENIED.asRuntimeException();
+				}
+				var upload = state.artifact();
+				boolean first = upload == null;
+				if (first) {
+					if (offset != 0 || complete) { throw Status.FAILED_PRECONDITION.asRuntimeException(); }
+					long count = jdbc.sql("SELECT COUNT(*) FROM job_artifact").query(Long.class).single();
+					if (count >= BUNDLE_LIMIT) {
+						throw Status.RESOURCE_EXHAUSTED.withDescription("Artifact bundle count limit reached").asRuntimeException();
 					}
-					file.getFD().sync();
+				} else if (upload.expired() || upload.complete() || upload.size() != offset) {
+					throw Status.FAILED_PRECONDITION.asRuntimeException();
 				}
-				// File sync alone does not guarantee the archive's name survives a crash.
-				if (complete) { syncDirectory(root); }
-			} catch (IOException exception) {
-				throw Status.INTERNAL.withDescription("Artifact storage unavailable").withCause(exception).asRuntimeException();
+				if (offset > maxJob - content.length) {
+					throw Status.RESOURCE_EXHAUSTED.withDescription("Job artifact byte quota exceeded").asRuntimeException();
+				}
+				long nextBytes = offset + content.length;
+				long priorCharge = state.charge();
+				long capacity = maxTotal - (state.usedBytes() - priorCharge);
+				if (nextBytes > capacity) {
+					throw Status.RESOURCE_EXHAUSTED.withDescription("Aggregate artifact byte quota exceeded").asRuntimeException();
+				}
+				long reservedBytes = nextBytes <= priorCharge ? priorCharge
+						: content.length == CHUNK_BYTES
+								? nextBytes + Math.min(RESERVATION_BYTES - CHUNK_BYTES, Math.min(maxJob, capacity) - nextBytes)
+								: nextBytes;
+				if (first || reservedBytes > priorCharge) {
+					// Durably reserve capacity before touching disk, amortizing the separate
+					// transaction across full chunks. Initial metadata commits in the same
+					// transaction; its FK locks cannot span fsync.
+					uploadTransaction.executeWithoutResult(tx2 -> {
+						if (first) {
+							jdbc.sql("INSERT INTO job_artifact(job_id, run_id, size_bytes, complete, expires_at) VALUES (:id,:run,0,false,:expiry)")
+									.param("id", job).param("run", owner.run())
+									.param("expiry", java.sql.Timestamp.from(Instant.now().plusSeconds(retentionSeconds))).update();
+						}
+						quota.setCharge(job, priorCharge, reservedBytes);
+					});
+				}
+				var path = path(job);
+				try {
+					// A rolled-back append is truncated on the next request. Never expose staging bytes.
+					if (Files.isSymbolicLink(path) || ((offset > 0 || complete) && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))) {
+						throw new IOException("Invalid or missing artifact path");
+					}
+					try (var file = new RandomAccessFile(path.toFile(), "rw")) {
+						if (file.length() < offset) { throw new IOException("artifact bytes missing"); }
+						if (file.length() != offset) { file.setLength(offset); }
+						if (!complete) {
+							file.seek(offset);
+							file.write(content);
+						}
+						file.getFD().sync();
+					}
+					// File sync alone does not guarantee the archive's name survives a crash.
+					if (complete) { syncDirectory(root); }
+				} catch (IOException exception) {
+					throw Status.INTERNAL.withDescription("Artifact storage unavailable").withCause(exception).asRuntimeException();
+				}
+				uploadTransaction.executeWithoutResult(tx -> {
+					int updated = jdbc.sql("UPDATE job_artifact SET size_bytes=:size, complete=:complete, last_activity_at=CURRENT_TIMESTAMP WHERE job_id=:id")
+							.param("size", nextBytes).param("complete",complete).param("id",job).update();
+					if (updated == 0) {
+						// A deleted job can cascade its staging metadata during the append.
+						// Keep the durable charge for the resulting orphan until reclamation.
+						throw Status.NOT_FOUND.withDescription("Job artifact staging metadata no longer exists").asRuntimeException();
+					}
+					// Release unused reservation only with durable publication. An aborted
+					// upload keeps its charge until the reaper can verify physical state.
+					if (complete) { quota.setCharge(job, reservedBytes, nextBytes); }
+				});
+			} finally {
+				// A session lock must never escape into the connection pool.
+				try { jdbc.sql("SELECT pg_advisory_unlock(178178)").query(Boolean.class).single(); }
+				catch (RuntimeException failure) {
+					try { connection.abort(Runnable::run); } catch (SQLException abortFailure) { failure.addSuppressed(abortFailure); }
+					throw failure;
+				}
 			}
-			int updated = jdbc.sql("UPDATE job_artifact SET size_bytes=:size, complete=:complete, last_activity_at=CURRENT_TIMESTAMP WHERE job_id=:id")
-					.param("size", nextBytes).param("complete",complete).param("id",job).update();
-			if (updated == 0) {
-				// A deleted job can cascade its staging metadata during the append.
-				// Keep the durable charge for the resulting orphan until reclamation.
-				throw Status.NOT_FOUND.withDescription("Job artifact staging metadata no longer exists").asRuntimeException();
-			}
-			// Release unused reservation only with durable publication. An aborted
-			// upload keeps its charge until the reaper can verify physical state.
-			if (complete) { quota.setCharge(job, reservedBytes, nextBytes); }
-		});
+		} catch (SQLException exception) {
+			throw Status.INTERNAL.withDescription("Artifact database unavailable").withCause(exception).asRuntimeException();
+		}
 	}
 
-	private UploadState uploadState(UUID job) {
+	/** Uses the already borrowed upload connection for both durable commits. */
+	PlatformTransactionManager uploadManager(DataSource single) {
+		return new org.springframework.jdbc.support.JdbcTransactionManager(single);
+	}
+
+	private UploadState uploadState(JdbcClient jdbc, UUID job) {
 		return jdbc.sql("""
 				SELECT q.initialized, q.used_bytes, COALESCE(c.size_bytes, 0) AS charge,
 					   j.id AS owner_id, j.pipeline_run_id, j.runner_id, j.runner_instance_id, j.status,
@@ -266,6 +281,7 @@ class JobArtifactStore {
 	static final class DownloadBusy extends RuntimeException { }
 
 	private void lock() {
+		jdbc.sql("SET LOCAL lock_timeout = '100ms'").update();
 		jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
 	}
 
@@ -304,7 +320,7 @@ class JobArtifactStore {
 		var physical = inventory.archives();
 		transaction.executeWithoutResult(tx -> {
 			lock();
-			// V10 upgrades charge existing archives before new uploads can write any bytes.
+			// V9 upgrades charge existing archives before new uploads can write any bytes.
 			quota.initialize(physical);
 			quota.setUnmanaged(inventory.unmanagedBytes());
 		});

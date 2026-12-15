@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-12 (local PR #299 review fixes)
+Last updated: 2026-12-15 (local PR #299 review fixes)
 
 Current phase: 4
 
@@ -204,7 +204,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 - Issue #178: local implementation on `feat/issue-178-job-artifacts` adds opt-in
   Runner collection from `artifacts/`, bounded mTLS chunk uploads, persistent
-  filesystem bundles with PostgreSQL metadata (V9), retention and size quotas,
+  filesystem bundles with PostgreSQL metadata (V8), retention and size quotas,
   and authenticated HTTPS downloads scoped to a run and Job. This work is not
   merged or released, and #178 remains open pending review and human merge.
   See [Job artifacts](architecture/job-artifacts.md). PR #299 follow-up isolates
@@ -288,8 +288,8 @@ workers; 64 KiB chunks retry pre-write contention with jitter until the capture
 deadline. Incomplete uploads expire after five minutes of inactivity, and shared
 file leases keep active downloads charged. Each reaper candidate is isolated.
 First-chunk metadata is committed before disk I/O to keep lifecycle row locks
-out of the storage path. Proposed Flyway sequence: #297 at V8, #299 at V9–V10,
-then #300 at a renumbered V11. Recheck this order before merge.
+out of the storage path. Superseded Flyway sequence: #297 at V8, #299 at V9–V10,
+then #300 at a renumbered V11. The latest local review fix below replaces this sequencing dependency.
 
 Review validation: isolated Control Plane `mvnw.cmd --batch-mode verify` passed
 with 667 tests, zero failures/errors, and 3 opt-in skips. Runner `go test ./...`,
@@ -314,5 +314,20 @@ Flyway merge order above still requires maintainer agreement.
 
 The next #299 follow-up persists archive deletions before releasing quota,
 returns retryable pre-write contention across replicas, and synchronizes the
-Linux slow-sink regression with actual subprocess exit. #297 must land first
-under the proposed migration order.
+Linux slow-sink regression with actual subprocess exit. The earlier migration-order proposal is superseded by the next follow-up.
+
+PR #299 latest review fixes (local, unmerged): artifact migrations now take V8
+and V9, the next free main versions, without depending on #297. Uploads borrow
+one connection and hold a session advisory lock across durable reservation and
+publication; reaper lock waits are bounded. Download leases expire after five
+minutes total or 30 seconds idle, independently of servlet progress. Other open
+migration PRs must rebase above V9 if this PR merges first.
+Local verification: Linux container `sh ./mvnw --batch-mode verify` passed 693
+tests (zero failures/errors, four skips), including all 22 artifact integration
+tests. Isolated Windows `mvnw.cmd --batch-mode verify` passed 693 tests (zero
+failures/errors, 29 OS/opt-in skips). Both platforms exercised idle and total
+lease expiry. Runner `go test ./...` and `go vet ./...` passed. The initial
+working-tree `mvnw.cmd -f control-plane/pom.xml --batch-mode -DskipTests test`
+attempt failed with disappearing generated classes due to editor interference;
+isolated verification avoids that shared target directory. `git diff --check`
+passed. Required hosted checks and approvals remain pending; nothing was pushed.

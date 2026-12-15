@@ -80,16 +80,43 @@ class JobArtifactIntegrationTest {
 		return jdbc.sql("SELECT used_bytes FROM job_artifact_disk_quota WHERE singleton").query(Long.class).single();
 	}
 
+	@Test void uploadsWithOneConnectionAndReaperHasBoundedContention() throws Exception {
+		var source = (com.zaxxer.hikari.HikariDataSource) dataSource;
+		try (var pool = new com.zaxxer.hikari.HikariDataSource()) {
+			pool.setJdbcUrl(source.getJdbcUrl()); pool.setUsername(source.getUsername()); pool.setPassword(source.getPassword());
+			pool.setMaximumPoolSize(1); pool.setConnectionTimeout(1000);
+			var singleJdbc=JdbcClient.create(pool);
+			var singleTransactions=new org.springframework.jdbc.support.JdbcTransactionManager(pool);
+			var singleStore=new JobArtifactStore(singleJdbc,singleTransactions,pool,directory.toString(),8,12,604800);
+			singleStore.put(job,"runner","instance",0,new byte[]{1},false);
+			singleStore.put(job,"runner","instance",1,new byte[0],true);
+			try (var held=pool.getConnection(); var lock=held.createStatement()) {
+				lock.execute("SELECT pg_advisory_lock(178178)");
+				try {
+					assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> assertThrows(org.springframework.dao.DataAccessException.class,store::reap));
+				} finally { lock.execute("SELECT pg_advisory_unlock(178178)"); }
+			}
+			try(var stream=singleStore.open(run,job)) { assertArrayEquals(new byte[]{1},stream.readAllBytes()); }
+		}
+	}
+
 	@Test void reservesBeforeWritingAndReusesHeadroomAcrossChunks() throws Exception {
-		var manager = spy(transactions);
-		var large = new JobArtifactStore(jdbc, manager, dataSource, directory.toString(), 2L << 20, 3L << 20, 604800);
+		var managers = new java.util.ArrayList<PlatformTransactionManager>();
+		var large = new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(), 2L << 20, 3L << 20, 604800) {
+			@Override PlatformTransactionManager uploadManager(DataSource single) {
+				var manager = spy(super.uploadManager(single)); managers.add(manager); return manager;
+			}
+		};
 		byte[] chunk = new byte[64 << 10];
 		for (int i = 0; i < 3; i++) {
 			large.put(job, "runner", "instance", (long) i * chunk.length, chunk, false);
 			assertEquals(1L << 20, chargedBytes());
 		}
 		// Three append transactions, but only one independent durable reservation.
-		verify(manager, times(4)).getTransaction(any());
+		assertEquals(3,managers.size());
+		verify(managers.get(0),times(2)).getTransaction(any());
+		verify(managers.get(1),times(1)).getTransaction(any());
+		verify(managers.get(2),times(1)).getTransaction(any());
 		long published = 3L * chunk.length;
 		large.put(job, "runner", "instance", published, new byte[0], true);
 		assertEquals(published, chargedBytes());
@@ -270,11 +297,12 @@ class JobArtifactIntegrationTest {
 	@Test void firstAppendDoesNotHoldPipelineParentLocksWhileStorageIsStalled() throws Exception {
 		var reserved = new CountDownLatch(1);
 		var resume = new CountDownLatch(1);
+		var actual = new java.util.concurrent.atomic.AtomicReference<PlatformTransactionManager>();
 		var pausedTransactions = mock(PlatformTransactionManager.class);
-		when(pausedTransactions.getTransaction(any())).thenAnswer(call -> transactions.getTransaction(call.getArgument(0)));
+		when(pausedTransactions.getTransaction(any())).thenAnswer(call -> actual.get().getTransaction(call.getArgument(0)));
 		var commits = new AtomicInteger();
 		doAnswer(call -> {
-			transactions.commit(call.getArgument(0));
+			actual.get().commit(call.getArgument(0));
 			if (commits.incrementAndGet() == 1) {
 				// Pause immediately before the append, while the outer advisory transaction is still live.
 				reserved.countDown();
@@ -283,10 +311,14 @@ class JobArtifactIntegrationTest {
 			return null;
 		}).when(pausedTransactions).commit(any());
 		doAnswer(call -> {
-			transactions.rollback(call.getArgument(0));
+			actual.get().rollback(call.getArgument(0));
 			return null;
 		}).when(pausedTransactions).rollback(any());
-		var paused = new JobArtifactStore(jdbc, pausedTransactions, dataSource, directory.toString(),8,12,604800);
+		var paused = new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(),8,12,604800) {
+			@Override PlatformTransactionManager uploadManager(DataSource single) {
+				actual.set(super.uploadManager(single)); return pausedTransactions;
+			}
+		};
 
 		try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			var upload = workers.submit(() -> paused.put(job, "runner", "instance", 0, new byte[]{1}, false));
@@ -344,23 +376,28 @@ class JobArtifactIntegrationTest {
 	}
 
 	private JobArtifactStore failAfterReservation() throws Exception {
+		var actual = new java.util.concurrent.atomic.AtomicReference<PlatformTransactionManager>();
 		var failingTransactions = mock(PlatformTransactionManager.class);
-		when(failingTransactions.getTransaction(any())).thenAnswer(call -> transactions.getTransaction(call.getArgument(0)));
+		when(failingTransactions.getTransaction(any())).thenAnswer(call -> actual.get().getTransaction(call.getArgument(0)));
 		var commits = new AtomicInteger();
 		doAnswer(call -> {
 			if (commits.incrementAndGet() == 1) {
-				transactions.commit(call.getArgument(0)); // Keep the real durable inner reservation.
+				actual.get().commit(call.getArgument(0)); // Keep the real durable inner reservation.
 			} else {
-				transactions.rollback(call.getArgument(0));
+				actual.get().rollback(call.getArgument(0));
 				throw new org.springframework.transaction.TransactionSystemException("simulated append commit failure");
 			}
 			return null;
 		}).when(failingTransactions).commit(any());
 		doAnswer(call -> {
-			transactions.rollback(call.getArgument(0));
+			actual.get().rollback(call.getArgument(0));
 			return null;
 		}).when(failingTransactions).rollback(any());
-		return new JobArtifactStore(jdbc, failingTransactions, dataSource, directory.toString(),8,12,604800);
+		return new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(),8,12,604800) {
+			@Override PlatformTransactionManager uploadManager(DataSource single) {
+				actual.set(super.uploadManager(single)); return failingTransactions;
+			}
+		};
 	}
 
 	@Test void returnsServiceUnavailableAfterBoundedWaitForTheArtifactAccountingLock() throws Exception {

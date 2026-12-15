@@ -71,6 +71,33 @@ class ArtifactReadLeasesTest {
 		assertFalse(Files.exists(busy));
 	}
 
+	@Test void idleLeaseExpiresWithoutAnotherServletRead() throws Exception {
+		var archive = Files.write(directory.resolve("idle.tar"), new byte[]{1,2});
+		var time = new java.util.concurrent.atomic.AtomicLong();
+		try (var stream = ArtifactReadLeases.open(archive, time::get)) {
+			assertFalse(ArtifactReadLeases.deleteIdle(archive));
+			time.set(ArtifactReadLeases.MAX_IDLE.toNanos());
+			ArtifactReadLeases.expireDownloads();
+			assertTrue(ArtifactReadLeases.deleteIdle(archive));
+			assertThrows(java.io.IOException.class, stream::read);
+		}
+	}
+
+	@Test void totalLeaseExpiresDespiteContinuingProgress() throws Exception {
+		var archive = Files.write(directory.resolve("slow.tar"), new byte[20]);
+		var time = new java.util.concurrent.atomic.AtomicLong();
+		try (var stream = ArtifactReadLeases.open(archive,time::get)) {
+			for (int i=0;i<14;i++) {
+				time.addAndGet(java.time.Duration.ofSeconds(20).toNanos());
+				assertEquals(0,stream.read());
+			}
+			time.set(ArtifactReadLeases.MAX_DOWNLOAD.toNanos());
+			ArtifactReadLeases.expireDownloads();
+			assertTrue(ArtifactReadLeases.deleteIdle(archive));
+			assertThrows(java.io.IOException.class,stream::read);
+		}
+	}
+
 	private static boolean anotherJvmCanReclaim(Path archive) throws Exception {
 		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
 		var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),

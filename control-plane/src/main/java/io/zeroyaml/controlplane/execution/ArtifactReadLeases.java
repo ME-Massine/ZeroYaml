@@ -25,10 +25,31 @@ final class ArtifactReadLeases {
 	private static final Logger log = LoggerFactory.getLogger(ArtifactReadLeases.class);
 	private static final boolean WINDOWS = System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("windows");
 	private static final Map<Path, Lease> readers = new HashMap<>();
+	static final java.time.Duration MAX_DOWNLOAD = java.time.Duration.ofMinutes(5);
+	static final java.time.Duration MAX_IDLE = java.time.Duration.ofSeconds(30);
+	private static final java.util.Set<Download> downloads = java.util.concurrent.ConcurrentHashMap.newKeySet();
+	static {
+		var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+			var thread = new Thread(task, "artifact-download-expiry"); thread.setDaemon(true); return thread;
+		});
+		timer.scheduleWithFixedDelay(ArtifactReadLeases::expireDownloads, 1, 1, java.util.concurrent.TimeUnit.SECONDS);
+	}
+
+	/** Runs independently of servlet writes, including a stalled client TCP window. */
+	static void expireDownloads() {
+		for (var download : downloads) {
+			try { download.expire(); }
+			catch (IOException failure) { log.warn("Could not close expired artifact download", failure); }
+		}
+	}
 
 	private ArtifactReadLeases() { }
 
 	static InputStream open(Path archive) throws IOException {
+		return open(archive, System::nanoTime);
+	}
+
+	static InputStream open(Path archive, java.util.function.LongSupplier ticker) throws IOException {
 		synchronized (readers) {
 			var lease = readers.get(archive);
 			if (lease == null) {
@@ -51,7 +72,9 @@ final class ArtifactReadLeases {
 				}
 			}
 			lease.count++;
-			return new Download(archive, lease);
+			var download = new Download(archive, lease, ticker);
+			downloads.add(download);
+			return download;
 		}
 	}
 
@@ -103,8 +126,17 @@ final class ArtifactReadLeases {
 		private final Lease lease;
 		private long position;
 		private boolean closed;
+		private final java.util.function.LongSupplier ticker;
+		private final long openedAt;
+		private long lastRead;
 
-		Download(Path archive, Lease lease) {
+		synchronized void expire() throws IOException {
+			long now = ticker.getAsLong();
+			if (now - openedAt >= MAX_DOWNLOAD.toNanos() || now - lastRead >= MAX_IDLE.toNanos()) { close(); }
+		}
+
+		Download(Path archive, Lease lease, java.util.function.LongSupplier ticker) {
+			this.ticker = ticker; this.openedAt = ticker.getAsLong(); this.lastRead = openedAt;
 			this.archive = archive;
 			this.lease = lease;
 		}
@@ -118,10 +150,11 @@ final class ArtifactReadLeases {
 		@Override
 		public synchronized int read(byte[] bytes, int offset, int length) throws IOException {
 			Objects.checkFromIndexSize(offset, length, bytes.length);
-			if (closed) { throw new IOException("Artifact download is closed"); }
+			expire();
+			if (closed) { throw new IOException("Artifact download is closed or expired"); }
 			if (length == 0) { return 0; }
 			int read = lease.read(position, bytes, offset, length);
-			if (read > 0) { position += read; }
+			if (read > 0) { position += read; lastRead = ticker.getAsLong(); }
 			return read;
 		}
 
@@ -129,6 +162,7 @@ final class ArtifactReadLeases {
 		public synchronized void close() throws IOException {
 			if (closed) { return; }
 			closed = true;
+			downloads.remove(this);
 			synchronized (readers) {
 				if (--lease.count == 0) {
 					readers.remove(archive);

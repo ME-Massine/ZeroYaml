@@ -18,14 +18,12 @@ class JobArtifactConfigurationTest {
 	private final JdbcClient jdbc = mock(JdbcClient.class);
 	private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
 
-	@Test void rejectsOneConnectionBeforeTouchingArtifactStorage(@TempDir Path temp) {
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void acceptsSingleConnectionForArtifacts(@TempDir Path temp) throws Exception {
 		try (var pool = new HikariDataSource()) {
 			pool.setMaximumPoolSize(1);
-			var directory = temp.resolve("artifacts");
-			var error = assertThrows(IllegalStateException.class,
-					() -> new JobArtifactStore(jdbc, transactions, pool, directory.toString(), 8, 12, 60));
-			assertTrue(error.getMessage().contains("spring.datasource.hikari.maximum-pool-size"));
-			assertFalse(Files.exists(directory));
+			assertTrue(new JobArtifactStore(jdbc,transactions,pool,temp.resolve("artifacts").toString(),8,12,60).enabled());
 		}
 	}
 
