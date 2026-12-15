@@ -74,9 +74,11 @@ backup and Flyway history from before the migration that creates that table.
 When a repository inspection fails, runs out of rate-limit retries, or an
 unexpected error prevents the run from being recorded, the check reports a
 failure. A redelivery that creates a run moves the same check back to queued or
-in progress, and then to the run's terminal result. When the Control Plane stops
-before it records a plan or an inspection result, redeliver the push so it
-can resume that work. Historical runs do not receive checks retroactively.
+in progress, and then to the run's terminal result. Pending inspection work and
+its rate-limit retries are held in memory. When the Control Plane stops before it
+records a run or an inspection result, the check reports an internal error 15
+minutes after the last scheduled attempt. Redeliver the push to resume that work.
+Historical runs do not receive checks retroactively.
 
 GitHub's create endpoint has no idempotency key. A create whose side effect
 remains invisible to the lookup after the retry delay could still duplicate

@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -227,6 +228,29 @@ class GitHubCheckRunsIntegrationTest {
 		var update = updates(1).getFirst();
 		assertEquals("failure", update.get("conclusion"));
 		assertTrue(((Map<?, ?>) update.get("output")).get("summary").toString().contains("internal error"));
+	}
+
+	@Test
+	void failsACheckWhosePushWorkWasLostButWaitsForAScheduledRetry() {
+		var lost = checks.record(PUSH);
+		var waiting = checks.record(push("delivery-2"));
+		checks.awaitRetry(waiting, Duration.ofHours(1));
+		var linked = checks.record(push("delivery-3"));
+		checks.link(linked, PLAN);
+		insertRun();
+		checks.publishBatch();
+
+		// Simulates a restart 30 minutes later: past the lost check's grace, inside the retry's.
+		jdbc.sql("UPDATE github_check_run SET decide_by = decide_by - INTERVAL '30 minutes'").update();
+		checks.publishBatch();
+
+		var update = updates(2).getLast();
+		assertEquals("failure", update.get("conclusion"));
+		assertTrue(((Map<?, ?>) update.get("output")).get("summary").toString().contains("Redeliver the push"));
+		assertEquals(Arrays.asList("INTERNAL_ERROR", "-", "-"), Stream.of(lost, waiting, linked)
+				.map(id -> jdbc.sql("SELECT COALESCE(preflight_outcome, '-') FROM github_check_run WHERE id = :id")
+						.param("id", id).query(String.class).single())
+				.toList());
 	}
 
 	@Test

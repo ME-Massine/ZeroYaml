@@ -200,6 +200,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 			if (attempt < 2 && ex.retryAfter().compareTo(Duration.ofHours(12)) <= 0
 					&& (rateLimitedPushes.containsKey(event.deliveryId()) || rateLimitedPushes.size() < QUEUE_CAPACITY)) {
 				var delay = ex.retryAfter().multipliedBy(1L << attempt);
+				checks.awaitRetry(check, delay);
 				rateLimitedPushes.put(event.deliveryId(), new RateLimitedPush(event, check, attempt + 1, clock.instant().plus(delay)));
 				log.warn("Push delivery {} was rate limited; a retry is scheduled", event.deliveryId());
 			} else {

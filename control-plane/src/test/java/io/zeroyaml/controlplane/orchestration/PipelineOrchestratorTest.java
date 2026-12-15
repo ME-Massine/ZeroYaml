@@ -153,6 +153,7 @@ class PipelineOrchestratorTest {
 		var check = UUID.randomUUID();
 		when(checks.record(push)).thenReturn(check);
 		retrying.handle(push);
+		verify(checks).awaitRetry(check, Duration.ofMinutes(1));
 
 		connections.clear();
 		when(retryClock.instant()).thenReturn(NOW.plusSeconds(60));

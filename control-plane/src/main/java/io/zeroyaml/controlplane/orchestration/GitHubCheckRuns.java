@@ -2,6 +2,7 @@ package io.zeroyaml.controlplane.orchestration;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -37,6 +38,9 @@ class GitHubCheckRuns {
 	private static final int MAX_UNWRITTEN_DECISIONS = 128;
 	// Longer than the one minute a publication can take, so only a stopped publisher loses its claim.
 	private static final int CLAIM_SECONDS = 120;
+	// Pending push work and unwritten decisions live in one JVM's memory. A check with neither a run nor an
+	// outcome this long after its last scheduled attempt was lost to a restart, so it must not stay queued.
+	private static final long DECISION_GRACE_SECONDS = 900;
 	// QUEUED means no run exists yet. It differs from a PENDING run, whose details link still has to be published.
 	private static final String DESIRED_STATE = "COALESCE(r.status, c.preflight_outcome, 'QUEUED')";
 
@@ -87,13 +91,24 @@ class GitHubCheckRuns {
 		var id = UUID.nameUUIDFromBytes(String.join("/", repository.owner(), repository.name(), revision, event.deliveryId())
 				.getBytes(StandardCharsets.UTF_8));
 		recordDecision(id, () -> jdbc.sql("""
-				INSERT INTO github_check_run (id, owner, repository, revision, delivery_id)
-				VALUES (:id, :owner, :repository, :revision, :delivery)
+				INSERT INTO github_check_run (id, owner, repository, revision, delivery_id, decide_by)
+				VALUES (:id, :owner, :repository, :revision, :delivery, clock_timestamp() + make_interval(secs => :grace))
 				ON CONFLICT (id) DO UPDATE SET publication_failures = 0, next_attempt_at = CURRENT_TIMESTAMP
 				WHERE github_check_run.publication_failures >= :limit
 				""").param("id", id).param("owner", repository.owner()).param("repository", repository.name())
-				.param("revision", revision).param("delivery", event.deliveryId()).param("limit", MAX_FAILURES).update());
+				.param("revision", revision).param("delivery", event.deliveryId()).param("limit", MAX_FAILURES)
+				.param("grace", DECISION_GRACE_SECONDS).update());
 		return id;
+	}
+
+	/** Extends the decision deadline past a retry that only this JVM's memory holds. */
+	void awaitRetry(UUID id, Duration delay) {
+		if (id != null) {
+			recordDecision(id, () -> jdbc.sql("""
+					UPDATE github_check_run SET decide_by = clock_timestamp() + make_interval(secs => :seconds)
+					WHERE id = :id AND preflight_outcome IS NULL
+					""").param("seconds", delay.toSeconds() + DECISION_GRACE_SECONDS).param("id", id).update());
+		}
 	}
 
 	/** Records the plan identity before Jobs enter the durable run, so publication can resume after a restart. */
@@ -153,6 +168,7 @@ class GitHubCheckRuns {
 	void publishBatch() {
 		try {
 			writeDecisions();
+			finishAbandoned();
 			for (var i = 0; i < BATCH_SIZE && !Thread.currentThread().isInterrupted(); i++) {
 				if (clock.instant().isBefore(pausedUntil) || !publishNext()) {
 					break;
@@ -160,6 +176,21 @@ class GitHubCheckRuns {
 			}
 		} catch (RuntimeException ex) {
 			log.error("GitHub check reconciliation failed ({})", ex.getClass().getSimpleName());
+		}
+	}
+
+	/** A later plan or outcome for the same delivery still replaces this failure. */
+	private void finishAbandoned() {
+		var abandoned = jdbc.sql("""
+				UPDATE github_check_run c SET preflight_outcome = 'INTERNAL_ERROR'
+				WHERE NOT c.settled AND c.preflight_outcome IS NULL AND c.decide_by < CURRENT_TIMESTAMP
+				AND NOT EXISTS (
+				    SELECT 1 FROM pipeline_run r WHERE r.pipeline_id = c.pipeline_id
+				    AND r.repository_location = c.repository_location AND r.revision = c.revision
+				)
+				""").update();
+		if (abandoned > 0) {
+			log.warn("{} GitHub check(s) lost their pending push work, likely to a restart; redeliver those pushes", abandoned);
 		}
 	}
 
