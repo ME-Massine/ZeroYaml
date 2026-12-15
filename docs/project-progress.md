@@ -331,3 +331,13 @@ working-tree `mvnw.cmd -f control-plane/pom.xml --batch-mode -DskipTests test`
 attempt failed with disappearing generated classes due to editor interference;
 isolated verification avoids that shared target directory. `git diff --check`
 passed. Required hosted checks and approvals remain pending; nothing was pushed.
+
+PR #299 latest download review fix (local, unmerged): the store now returns
+committed archive length with its leased stream, and HTTPS downloads declare
+that length in Content-Length. Clients can detect a short response caused by
+lease expiry or a transport failure. The download integration test asserts the
+header matches the stored archive bytes. Isolated Linux Control Plane
+`sh ./mvnw --batch-mode verify` passed 693 tests (zero failures/errors, 4
+OS/opt-in skips), including all 22 artifact integration tests.
+`git diff --check` passed. This change remains unmerged; required hosted checks
+and human review remain pending. Nothing was staged, committed, or pushed.

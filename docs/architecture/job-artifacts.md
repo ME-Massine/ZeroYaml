@@ -137,7 +137,11 @@ restored from a pre-artifact backup before testing the new numbering.
 
 `GET /api/v1/pipeline-runs/{runId}/jobs/{jobId}/artifacts` streams the archive with
 `Content-Type: application/x-tar`, attachment filename `artifacts.tar`,
-`Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`.
+`Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`. Each successful
+download declares `Content-Length` from the committed archive metadata. If a
+lease expires or streaming fails before that many bytes arrive, clients and
+proxies can detect the incomplete response rather than accept a short archive
+as a complete download.
 
 The reader uses `ZEROYAML_JOB_LOGS_READ_TOKEN` and the existing native HTTPS
 policy: TLS plus explicit `server.forward-headers-strategy=NONE` are required.

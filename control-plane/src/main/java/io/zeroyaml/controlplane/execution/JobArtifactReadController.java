@@ -92,7 +92,7 @@ class JobArtifactReadController {
 		} catch (IllegalArgumentException exception) {
 			return ResponseEntity.badRequest().build();
 		}
-		java.io.InputStream records;
+		JobArtifactStore.OpenedArtifact records;
 		try {
 			records = artifacts.open(run, id.value());
 		} catch (JobArtifactStore.DownloadBusy busy) {
@@ -103,11 +103,14 @@ class JobArtifactReadController {
 			return ResponseEntity.notFound().build();
 		}
 		log.info("Serving Job artifact for runId={} jobId={}", run, id.value());
+		// The committed length lets clients detect a lease expiry or other early
+		// close after the response's status and headers have already been sent.
 		return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+				.contentLength(records.sizeBytes())
 				.header(HttpHeaders.CONTENT_TYPE, "application/x-tar")
 				.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=artifacts.tar")
 				.header("X-Content-Type-Options", "nosniff")
-				.body(new org.springframework.core.io.InputStreamResource(records));
+				.body(new org.springframework.core.io.InputStreamResource(records.stream()));
 	}
 
 	/**

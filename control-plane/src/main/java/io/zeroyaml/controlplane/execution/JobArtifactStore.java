@@ -244,20 +244,20 @@ class JobArtifactStore {
 				}).single();
 	}
 
-	InputStream open(long run, UUID job) {
+	OpenedArtifact open(long run, UUID job) {
 		if (!enabled()) { return null; }
 		if (!downloadAdmission.tryAcquire()) { throw new DownloadBusy(); }
 		var opened = new AtomicReference<InputStream>();
 		try {
 			return transaction.execute(tx -> {
 				lockForDownload();
-				var found = jdbc.sql("SELECT COUNT(*) FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
-						.param("id",job).param("run",run).query(Long.class).single();
-				if (found == 0) { return null; }
+				var size = jdbc.sql("SELECT size_bytes FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
+						.param("id",job).param("run",run).query(Long.class).optional();
+				if (size.isEmpty()) { return null; }
 				try {
 					var stream = ArtifactReadLeases.open(path(job));
 					opened.set(stream);
-					return stream;
+					return new OpenedArtifact(stream, size.get());
 				} catch (IOException exception) {
 					log.warn("Could not open stored artifact for job {}", job, exception);
 					throw Status.INTERNAL.withDescription("Artifact storage unavailable").withCause(exception).asRuntimeException();
@@ -274,6 +274,14 @@ class JobArtifactStore {
 		} finally {
 			downloadAdmission.release();
 		}
+	}
+
+	/** A leased stream and its committed length, read under the same accounting lock.
+	 * Closing the result releases the lease, including when streaming fails.
+	 */
+	record OpenedArtifact(InputStream stream, long sizeBytes) implements AutoCloseable {
+		@Override
+		public void close() throws IOException { stream.close(); }
 	}
 
 	static final class UploadBusy extends RuntimeException { }

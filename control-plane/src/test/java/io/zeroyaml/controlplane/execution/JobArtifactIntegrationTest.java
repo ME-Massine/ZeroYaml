@@ -96,7 +96,7 @@ class JobArtifactIntegrationTest {
 					assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> assertThrows(org.springframework.dao.DataAccessException.class,store::reap));
 				} finally { lock.execute("SELECT pg_advisory_unlock(178178)"); }
 			}
-			try(var stream=singleStore.open(run,job)) { assertArrayEquals(new byte[]{1},stream.readAllBytes()); }
+			try(var stream=singleStore.open(run,job)) { assertArrayEquals(new byte[]{1},stream.stream().readAllBytes()); }
 		}
 	}
 
@@ -122,7 +122,8 @@ class JobArtifactIntegrationTest {
 		assertEquals(published, chargedBytes());
 		try (var input = large.open(run, job)) {
 			assertNotNull(input);
-			assertEquals(published, input.readAllBytes().length);
+			assertEquals(published, input.sizeBytes());
+			assertEquals(published, input.stream().readAllBytes().length);
 		}
 	}
 
@@ -138,7 +139,7 @@ class JobArtifactIntegrationTest {
 		store.put(job, "runner", "instance", 1, new byte[0], true);
 		try (var input = store.open(run, job)) {
 			assertNotNull(input);
-			assertEquals(1, input.read());
+			assertEquals(1, input.stream().read());
 		}
 	}
 
@@ -194,6 +195,7 @@ class JobArtifactIntegrationTest {
 			String path="/api/v1/pipeline-runs/"+run+"/jobs/"+job+"/artifacts";
 			mvc.perform(get(path).secure(true).header("Authorization","Bearer "+token))
 				.andExpect(status().isOk()).andExpect(content().bytes(data))
+				.andExpect(header().longValue("Content-Length", data.length))
 				.andExpect(header().string("Content-Disposition","attachment; filename=artifacts.tar"));
 			mvc.perform(get(path).secure(true)).andExpect(status().isUnauthorized());
 			String malformed = "/api/v1/pipeline-runs/not-numeric/jobs/" + job + "/artifacts";
@@ -459,7 +461,7 @@ class JobArtifactIntegrationTest {
 		assertEquals(1, Files.size(directory.resolve(third+".tar")));
 		assertTrue(Files.exists(orphan), "Upload admission must not reconcile unrelated files");
 		try (var published = store.open(run, job)) {
-			assertEquals(1, published.read());
+			assertEquals(1, published.stream().read());
 		}
 		assertTrue(Files.exists(orphan), "Download admission must not reconcile unrelated files");
 		store.reap();
