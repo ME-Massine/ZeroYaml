@@ -25,6 +25,9 @@ import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 
+import javax.sql.DataSource;
+
+import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -57,7 +60,7 @@ class JobArtifactStore {
 	private final long maxTotal;
 	private final long retentionSeconds;
 
-	JobArtifactStore(JdbcClient jdbc, PlatformTransactionManager transactions,
+	JobArtifactStore(JdbcClient jdbc, PlatformTransactionManager transactions, DataSource dataSource,
 			@Value("${zeroyaml.artifacts.directory:}") String directory,
 			@Value("${zeroyaml.artifacts.max-job-bytes:104857600}") long maxJob,
 			@Value("${zeroyaml.artifacts.max-total-bytes:1073741824}") long maxTotal,
@@ -74,6 +77,10 @@ class JobArtifactStore {
 		if (maxJob < 1 || maxTotal < maxJob || retentionSeconds < 1) {
 			throw new IllegalStateException("Artifact limits must be positive; total must cover one Job");
 		}
+		// Hikari returns -1 before initialization when using its default (10).
+		if (configuredRoot != null && dataSource instanceof HikariDataSource pool && pool.getMaximumPoolSize() == 1) {
+			throw new IllegalStateException("Artifact storage requires spring.datasource.hikari.maximum-pool-size >= 2");
+		}
 		this.root = configuredRoot == null ? null : privateRoot(configuredRoot);
 	}
 
@@ -87,8 +94,9 @@ class JobArtifactStore {
 		}
 		Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(PRIVATE_MODE));
 		if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || !Files.isWritable(directory)
-				|| !PRIVATE_MODE.containsAll(Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS))) {
-			throw new IllegalStateException("Artifact directory must be writable and private (mode 0700)");
+				|| !Files.isReadable(directory) || !Files.isExecutable(directory)
+				|| !PRIVATE_MODE.equals(Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS))) {
+			throw new IllegalStateException("Artifact directory must be private, readable, writable, and searchable (owner mode 0700)");
 		}
 		// Make newly created path components durable, not just their contents.
 		for (var path = directory; !path.equals(ancestor); path = path.getParent()) {
@@ -395,22 +403,38 @@ class JobArtifactStore {
 					quota.setCharge(id, quota.charge(id), 0);
 					return;
 				}
-				if (hasUncommittedTail(archive, row.get())) {
-					try (var data = new RandomAccessFile(archive.toFile(), "rw")) {
-						data.setLength(row.get().size());
-						data.getFD().sync();
-					}
+				long charged = quota.charge(id);
+				long actual = physicalSize(archive);
+				var artifact = row.get();
+				// A previous attempt can leave a shorter file visible without making
+				// that length durable. Retry the sync before reclaiming any staged bytes.
+				if (!artifact.complete() && (actual > artifact.size() || actual < charged)) {
+					actual = reconcileStagedFile(archive, artifact.size());
 				}
-				quota.setCharge(id, quota.charge(id), physicalSize(archive));
+				quota.setCharge(id, charged, actual);
 			} catch (IOException exception) {
 				throw Status.INTERNAL.withDescription("Artifact recovery unavailable").withCause(exception).asRuntimeException();
 			}
 		});
 	}
 
-	private static boolean hasUncommittedTail(Path file, Stored row) throws IOException {
-		// Never open another descriptor for an archive that could be serving a download.
-		return !row.complete() && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > row.size();
+	private long reconcileStagedFile(Path archive, long committedBytes) throws IOException {
+		FileChannel data;
+		try {
+			data = FileChannel.open(archive, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+		} catch (NoSuchFileException absent) {
+			syncDirectory(root);
+			return 0;
+		}
+		try (data) {
+			data.truncate(committedBytes);
+			syncStagedFile(data);
+			return data.size();
+		}
+	}
+
+	void syncStagedFile(FileChannel file) throws IOException {
+		file.force(true);
 	}
 
 	private static long physicalSize(Path file) throws IOException {

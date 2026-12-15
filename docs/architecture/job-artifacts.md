@@ -32,14 +32,16 @@ headers and padding; larger server limits do not increase this bound.
 Use a persistent volume and back up it and PostgreSQL together. All Control Plane
 replicas must see the same private directory. A PostgreSQL advisory transaction
 lock serializes accounting and file operations across replicas. The service creates missing directories with mode 0700 and rejects a
-configured directory with group/other permissions. Deploy with a private,
+configured directory unless it is private (mode 0700) and the service can
+read, write, and traverse it. Deploy with a private,
 service-owned volume and trusted parent directories. The artifact store requires
 POSIX permissions, directory sync, and reliable advisory file locks; leave it
 disabled on filesystems that do not support these features. Avoid out-of-band file edits. Stop old Control Plane artifact writers before
 upgrading to V10: older writers do not reserve bytes in the new ledger. V10 rejects
 new uploads until the background worker charges existing files. The configured
-database pool must allow at least two connections for a quota reservation,
-in addition to capacity for unrelated Control Plane work.
+Hikari pool must allow at least two connections for a quota reservation.
+Startup rejects `spring.datasource.hikari.maximum-pool-size=1` when artifacts
+are enabled. Size the pool for unrelated Control Plane work as well.
 
 ## Capture and publication
 

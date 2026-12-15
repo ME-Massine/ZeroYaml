@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
+import javax.sql.DataSource;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +52,7 @@ import com.google.protobuf.ByteString;
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class JobArtifactIntegrationTest {
 	@Autowired JdbcClient jdbc;
+	@Autowired DataSource dataSource;
 	@Autowired PlatformTransactionManager transactions;
 	@TempDir Path directory;
 	UUID job;
@@ -65,7 +67,7 @@ class JobArtifactIntegrationTest {
 				.param("id",UUID.randomUUID()).query(Long.class).single();
 		jdbc.sql("INSERT INTO job(id,pipeline_run_id,step_name,step_position,repository_location,revision,command_json,working_directory,status,created_at,queued_at,runner_id,runner_instance_id,step_dependencies) VALUES (:id,:run,'build',1,'https://example.test/repo','abc','[\"true\"]','.', 'QUEUED',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'runner','instance','[]')")
 				.param("id",job).param("run",run).update();
-		store=new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+		store=new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(),8,12,604800);
 		store.reap();
 	}
 
@@ -80,7 +82,7 @@ class JobArtifactIntegrationTest {
 
 	@Test void reservesBeforeWritingAndReusesHeadroomAcrossChunks() throws Exception {
 		var manager = spy(transactions);
-		var large = new JobArtifactStore(jdbc, manager, directory.toString(), 2L << 20, 3L << 20, 604800);
+		var large = new JobArtifactStore(jdbc, manager, dataSource, directory.toString(), 2L << 20, 3L << 20, 604800);
 		byte[] chunk = new byte[64 << 10];
 		for (int i = 0; i < 3; i++) {
 			large.put(job, "runner", "instance", (long) i * chunk.length, chunk, false);
@@ -115,14 +117,29 @@ class JobArtifactIntegrationTest {
 
 	@Test void createsPrivateDirectoryAndRejectsSharedPermissions() throws Exception {
 		var nested = directory.resolve("new").resolve("artifacts");
-		new JobArtifactStore(jdbc, transactions, nested.toString(), 8, 12, 604800);
+		new JobArtifactStore(jdbc, transactions, dataSource, nested.toString(), 8, 12, 604800);
 		assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"),
 				Files.getPosixFilePermissions(nested));
 		var shared = java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-x---");
 		Files.setPosixFilePermissions(nested, shared);
 		assertThrows(IllegalStateException.class,
-				() -> new JobArtifactStore(jdbc, transactions, nested.toString(), 8, 12, 604800));
+				() -> new JobArtifactStore(jdbc, transactions, dataSource, nested.toString(), 8, 12, 604800));
 		assertEquals(shared, Files.getPosixFilePermissions(nested));
+	}
+
+	@Test void rejectsPrivateDirectoryWithoutOwnerReadOrSearch() throws Exception {
+		var nested = Files.createDirectory(directory.resolve("restricted"));
+		var ownerMode = java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
+		try {
+			for (String mode : new String[]{"-wx------", "rw-------"}) {
+				Files.setPosixFilePermissions(nested, java.nio.file.attribute.PosixFilePermissions.fromString(mode));
+				var error = assertThrows(IllegalStateException.class,
+						() -> new JobArtifactStore(jdbc, transactions, dataSource, nested.toString(), 8, 12, 604800));
+				assertTrue(error.getMessage().contains("owner mode 0700"));
+			}
+		} finally {
+			Files.setPosixFilePermissions(nested, ownerMode);
+		}
 	}
 
 	@Test void uploadsOverGrpcAndDownloadsOnlyPublishedRunScopedBytesAfterRestart() throws Exception {
@@ -141,7 +158,7 @@ class JobArtifactIntegrationTest {
 			client.putArtifact(request.setContent(ByteString.copyFrom(data)).build());
 			assertNull(store.open(run,job));
 			client.putArtifact(request.clearContent().setOffset(3).setComplete(true).build());
-			store=new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+			store=new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(),8,12,604800);
 			assertNull(store.open(run+1,job));
 			var properties=new ServerProperties(); var ssl=new Ssl(); ssl.setEnabled(true); properties.setSsl(ssl);
 			properties.setForwardHeadersStrategy(ServerProperties.ForwardHeadersStrategy.NONE);
@@ -183,7 +200,7 @@ class JobArtifactIntegrationTest {
 		assertEquals(8, Files.size(directory.resolve(job+".tar")));
 		assertEquals(12, chargedBytes());
 
-		var restarted = new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+		var restarted = new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(),8,12,604800);
 		assertEquals(Status.Code.RESOURCE_EXHAUSTED, assertThrows(StatusRuntimeException.class,
 				() -> restarted.put(other, "runner", "instance", 4, new byte[1], false)).getStatus().getCode());
 		restarted.reap();
@@ -191,6 +208,27 @@ class JobArtifactIntegrationTest {
 		assertEquals(10, chargedBytes());
 		restarted.put(other, "runner", "instance", 4, new byte[2], false);
 		assertEquals(12, chargedBytes());
+	}
+
+	@Test void retriesStagedFileSyncBeforeReleasingQuotaEvenAfterTruncation() throws Exception {
+		store.put(job, "runner", "instance", 0, new byte[6], false);
+		assertThrows(org.springframework.transaction.TransactionSystemException.class,
+				() -> failAfterReservation().put(job, "runner", "instance", 6, new byte[2], false));
+		var archive = directory.resolve(job + ".tar");
+		assertEquals(8, Files.size(archive));
+		assertEquals(8, chargedBytes());
+
+		var reaper = spy(store);
+		doThrow(new java.io.IOException("staged file sync interrupted")).doCallRealMethod()
+				.when(reaper).syncStagedFile(any());
+		reaper.reap();
+		assertEquals(6, Files.size(archive));
+		assertEquals(8, chargedBytes());
+
+		reaper.reap();
+		verify(reaper, times(2)).syncStagedFile(any());
+		assertEquals(6, Files.size(archive));
+		assertEquals(6, chargedBytes());
 	}
 
 	@Test void chargesAFirstChunkOrphanUntilReaperRemovesIt() throws Exception {
@@ -248,7 +286,7 @@ class JobArtifactIntegrationTest {
 			transactions.rollback(call.getArgument(0));
 			return null;
 		}).when(pausedTransactions).rollback(any());
-		var paused = new JobArtifactStore(jdbc,pausedTransactions,directory.toString(),8,12,604800);
+		var paused = new JobArtifactStore(jdbc, pausedTransactions, dataSource, directory.toString(),8,12,604800);
 
 		try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			var upload = workers.submit(() -> paused.put(job, "runner", "instance", 0, new byte[]{1}, false));
@@ -322,7 +360,7 @@ class JobArtifactIntegrationTest {
 			transactions.rollback(call.getArgument(0));
 			return null;
 		}).when(failingTransactions).rollback(any());
-		return new JobArtifactStore(jdbc,failingTransactions,directory.toString(),8,12,604800);
+		return new JobArtifactStore(jdbc, failingTransactions, dataSource, directory.toString(),8,12,604800);
 	}
 
 	@Test void returnsServiceUnavailableAfterBoundedWaitForTheArtifactAccountingLock() throws Exception {
@@ -483,7 +521,7 @@ class JobArtifactIntegrationTest {
 	@Test void expiredArchivesStayChargedUntilAllReplicaReadersClose() throws Exception {
 		store.put(job,"runner","instance",0,new byte[8],false);
 		store.put(job,"runner","instance",8,new byte[0],true);
-		var otherReplica=new JobArtifactStore(jdbc,transactions,directory.toString(),8,12,604800);
+		var otherReplica=new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(),8,12,604800);
 		var first=store.open(run,job);
 		var second=store.open(run,job);
 		try {
@@ -511,7 +549,7 @@ class JobArtifactIntegrationTest {
 			transactions.rollback(call.getArgument(0));
 			throw commitFailure;
 		}).when(failingTransactions).commit(any());
-		var reader = new JobArtifactStore(jdbc,failingTransactions,directory.toString(),8,12,604800);
+		var reader = new JobArtifactStore(jdbc, failingTransactions, dataSource, directory.toString(),8,12,604800);
 		assertSame(commitFailure, assertThrows(org.springframework.transaction.TransactionSystemException.class,
 				() -> reader.open(run,job)));
 
