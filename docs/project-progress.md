@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-11 (Phase 4 run summary work)
+Last updated: 2026-12-13 (Phase 4 GitHub check runs)
 
 Current phase: 4
 
@@ -35,6 +35,8 @@ Connected repository persistence for issue #19 is merged into `main` (pull reque
 The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runner whose Docker daemon answers at startup and whose registration was accepted reports `accepting_work = true`, and each accepted `RunJob` starts a background execution: a workspace volume, a checkout container that fetches the dispatched revision, and a Job container that runs the dispatched command as its entrypoint in the dispatched working directory, under memory, process-count, and `no-new-privileges` bounds and a configurable timeout. Every container and the volume are removed on success, failure, timeout, and cancellation, and each execution sends a running and a terminal status report through the issue #27 reporter. Job image and timeout are Runner configuration because the `runner.v1` contract does not carry them yet.
 
 ## Completed
+
+- The HTTPS v1 run summary (#175, PR #296) is merged into `main`. V7 records the trigger for new GitHub pushes and reports `UNKNOWN` for existing runs. See the [v1 run summary contract](./architecture/pipeline-orchestration.md#run-summary-api-v1).
 
 - Bootstrapped the Spring Boot control-plane service.
 - Bootstrapped the Go runner service.
@@ -200,8 +202,8 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 ## In progress
 
-- Issue #175 adds commit, trigger, duration, and ordered Job outcomes to the HTTPS v1 run summary. V7 records the trigger for new GitHub push runs and reports `UNKNOWN` for existing rows. The change is pending review and merge. See the [v1 run summary contract](./architecture/pipeline-orchestration.md#run-summary-api-v1).
-- Phase 4 issues #176–#179 were in Backlog at the handoff.
+- The local implementation for #177 publishes the lifecycle of accepted GitHub branch pushes through an optional GitHub App. It keeps the check ID across redelivery and links failures to the protected run and Job log endpoints. Unexpected start failures and conflicting build files fail the check, lost check records and plan links are retried, and a GitHub rate limit pauses all publication. The migration is V8, the next free version on `main`; #297 and #299 also use V8, so whichever pull requests merge later must renumber. The change is pending review and merge. See [GitHub check runs](./architecture/github-check-runs.md).
+- Phase 4 issues #176 and #178 have open pull requests (#297 and #299).
 
 ## Roadmap
 

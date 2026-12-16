@@ -665,6 +665,13 @@ one. When pipeline work is at capacity, a push is answered `503` so GitHub can
 redeliver it. Step order, dispatch outcomes, and limits are documented in
 [`docs/architecture/pipeline-orchestration.md`](./docs/architecture/pipeline-orchestration.md).
 
+### GitHub Checks
+
+The Control Plane can publish GitHub check runs for connected repositories.
+Use a GitHub App installation token with Checks write access and an HTTPS
+base URL for run summaries and Job logs. See the
+[GitHub check configuration and recovery guide](./docs/architecture/github-check-runs.md).
+
 ### Control Plane database
 
 The Control Plane stores connected repository metadata in PostgreSQL. Flyway
