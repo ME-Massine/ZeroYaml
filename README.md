@@ -106,6 +106,9 @@ sequenceDiagram
 
 For example, a repository with a supported Maven layout produces a build step followed by a test step. The local fixture demonstrates both successful and failed pipelines; the [end-to-end runbook](docs/local-development-workflow.md) explains how to inspect their persisted state.
 
+A configured GitHub App can publish a check for each supported push, with a
+run summary and links to the failed Job's logs. See [GitHub check runs](docs/architecture/github-check-runs.md).
+
 ## Technology stack
 
 | Technology | Responsibility |

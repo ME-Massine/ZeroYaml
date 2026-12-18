@@ -121,7 +121,7 @@ class JobArtifactStore {
 			var jdbc = JdbcClient.create(single);
 			var quota = new ArtifactDiskQuota(jdbc);
 			var uploadTransaction = new TransactionTemplate(uploadManager(single));
-			if (!jdbc.sql("SELECT pg_try_advisory_lock(178178)").query(Boolean.class).single()) {
+			if (!jdbc.sql("SELECT pg_try_advisory_lock(178179, :key)").param("key",job.hashCode()).query(Boolean.class).single()) {
 				throw new UploadBusy();
 			}
 			try {
@@ -138,10 +138,7 @@ class JobArtifactStore {
 				boolean first = upload == null;
 				if (first) {
 					if (offset != 0 || complete) { throw Status.FAILED_PRECONDITION.asRuntimeException(); }
-					long count = jdbc.sql("SELECT COUNT(*) FROM job_artifact").query(Long.class).single();
-					if (count >= BUNDLE_LIMIT) {
-						throw Status.RESOURCE_EXHAUSTED.withDescription("Artifact bundle count limit reached").asRuntimeException();
-					}
+
 				} else if (upload.expired() || upload.complete() || upload.size() != offset) {
 					throw Status.FAILED_PRECONDITION.asRuntimeException();
 				}
@@ -150,27 +147,28 @@ class JobArtifactStore {
 				}
 				long nextBytes = offset + content.length;
 				long priorCharge = state.charge();
-				long capacity = maxTotal - (state.usedBytes() - priorCharge);
-				if (nextBytes > capacity) {
-					throw Status.RESOURCE_EXHAUSTED.withDescription("Aggregate artifact byte quota exceeded").asRuntimeException();
-				}
-				long reservedBytes = nextBytes <= priorCharge ? priorCharge
-						: content.length == CHUNK_BYTES
-								? nextBytes + Math.min(RESERVATION_BYTES - CHUNK_BYTES, Math.min(maxJob, capacity) - nextBytes)
-								: nextBytes;
-				if (first || reservedBytes > priorCharge) {
-					// Durably reserve capacity before touching disk, amortizing the separate
-					// transaction across full chunks. Initial metadata commits in the same
-					// transaction; its FK locks cannot span fsync.
-					uploadTransaction.executeWithoutResult(tx2 -> {
-						if (first) {
-							jdbc.sql("INSERT INTO job_artifact(job_id, run_id, size_bytes, complete, expires_at) VALUES (:id,:run,0,false,:expiry)")
-									.param("id", job).param("run", owner.run())
-									.param("expiry", java.sql.Timestamp.from(Instant.now().plusSeconds(retentionSeconds))).update();
+				long reservedBytes = priorCharge;
+				if (first || nextBytes > priorCharge) {
+					reservedBytes = uploadTransaction.execute(tx -> {
+						// This refusal is before any mutation and safe to retry.
+						if (!jdbc.sql("SELECT pg_try_advisory_xact_lock(178178)").query(Boolean.class).single()) { throw new UploadBusy(); }
+						var current = uploadState(jdbc, job);
+						long capacity = maxTotal - (current.usedBytes() - priorCharge);
+						if (nextBytes > capacity) { throw Status.RESOURCE_EXHAUSTED.withDescription("Aggregate artifact byte quota exceeded").asRuntimeException(); }
+						if (first && jdbc.sql("SELECT COUNT(*) FROM job_artifact").query(Long.class).single() >= BUNDLE_LIMIT) {
+							throw Status.RESOURCE_EXHAUSTED.withDescription("Artifact bundle count limit reached").asRuntimeException();
 						}
-						quota.setCharge(job, priorCharge, reservedBytes);
+						long charge = nextBytes <= priorCharge ? priorCharge
+								: content.length == CHUNK_BYTES ? nextBytes + Math.min(RESERVATION_BYTES - CHUNK_BYTES, Math.min(maxJob,capacity) - nextBytes) : nextBytes;
+						if (first) {
+							jdbc.sql("INSERT INTO job_artifact(job_id,run_id,size_bytes,complete,expires_at) VALUES (:id,:run,0,false,:expiry)")
+									.param("id",job).param("run",owner.run()).param("expiry",java.sql.Timestamp.from(Instant.now().plusSeconds(retentionSeconds))).update();
+						}
+						quota.setCharge(job,priorCharge,charge);
+						return charge;
 					});
 				}
+				long committedCharge = reservedBytes;
 				var path = path(job);
 				try {
 					// A rolled-back append is truncated on the next request. Never expose staging bytes.
@@ -201,11 +199,14 @@ class JobArtifactStore {
 					}
 					// Release unused reservation only with durable publication. An aborted
 					// upload keeps its charge until the reaper can verify physical state.
-					if (complete) { quota.setCharge(job, reservedBytes, nextBytes); }
+					if (complete) {
+						lockGlobal(jdbc);
+						quota.setCharge(job, committedCharge, nextBytes);
+					}
 				});
 			} finally {
 				// A session lock must never escape into the connection pool.
-				try { jdbc.sql("SELECT pg_advisory_unlock(178178)").query(Boolean.class).single(); }
+				try { jdbc.sql("SELECT pg_advisory_unlock(178179, :key)").param("key",job.hashCode()).query(Boolean.class).single(); }
 				catch (RuntimeException failure) {
 					try { connection.abort(Runnable::run); } catch (SQLException abortFailure) { failure.addSuppressed(abortFailure); }
 					throw failure;
@@ -250,7 +251,7 @@ class JobArtifactStore {
 		var opened = new AtomicReference<InputStream>();
 		try {
 			return transaction.execute(tx -> {
-				lockForDownload();
+				lockForDownload(job);
 				var size = jdbc.sql("SELECT size_bytes FROM job_artifact WHERE job_id=:id AND run_id=:run AND complete=true AND expires_at>CURRENT_TIMESTAMP")
 						.param("id",job).param("run",run).query(Long.class).optional();
 				if (size.isEmpty()) { return null; }
@@ -288,16 +289,23 @@ class JobArtifactStore {
 
 	static final class DownloadBusy extends RuntimeException { }
 
-	private void lock() {
-		jdbc.sql("SET LOCAL lock_timeout = '100ms'").update();
-		jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
+	private void lock() { lockGlobal(jdbc); }
+
+	private static void lockGlobal(JdbcClient client) {
+		client.sql("SET LOCAL lock_timeout = '100ms'").update();
+		client.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
 	}
 
-	private void lockForDownload() {
+	private void lockJob(UUID job) {
+		jdbc.sql("SET LOCAL lock_timeout = '100ms'").update();
+		jdbc.sql("SELECT pg_advisory_xact_lock(178179, :key)").param("key",job.hashCode()).query(rs -> { rs.next(); return 0; });
+	}
+
+	private void lockForDownload(UUID job) {
 		// One admitted open per replica may wait briefly between upload chunks.
 		jdbc.sql("SET LOCAL lock_timeout = '100ms'").update();
 		try {
-			lock();
+			lockJob(job);
 		} catch (DataAccessException exception) {
 			if (exception.getMostSpecificCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState())) {
 				throw new DownloadBusy();
@@ -407,7 +415,7 @@ class JobArtifactStore {
 
 	private void reconcile(UUID id) {
 		transaction.executeWithoutResult(tx -> {
-			lock();
+			lockJob(id);
 			// Uploads and another reaper can change the snapshot before this transaction.
 			var row = stored(id);
 			var archive = path(id);
@@ -424,6 +432,7 @@ class JobArtifactStore {
 					if (row.isPresent()) {
 						jdbc.sql("DELETE FROM job_artifact WHERE job_id=:id").param("id", id).update();
 					}
+					lock();
 					quota.setCharge(id, quota.charge(id), 0);
 					return;
 				}
@@ -435,6 +444,7 @@ class JobArtifactStore {
 				if (!artifact.complete() && (actual > artifact.size() || actual < charged)) {
 					actual = reconcileStagedFile(archive, artifact.size());
 				}
+				lock();
 				quota.setCharge(id, charged, actual);
 			} catch (IOException exception) {
 				throw Status.INTERNAL.withDescription("Artifact recovery unavailable").withCause(exception).asRuntimeException();

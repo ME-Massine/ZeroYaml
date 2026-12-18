@@ -72,7 +72,7 @@ class JobLogGrpcServer implements SmartLifecycle {
 					.keyManager(properties.certificate().toFile(), properties.privateKey().toFile())
 					.trustManager(properties.clientCa().toFile())
 					.clientAuth(TlsServerCredentials.ClientAuth.REQUIRE).build();
-			var callLimit = new ConcurrentCallLimit("Job log ingress", MAX_CONCURRENT_CALLS);
+			var callLimit = new ConcurrentCallLimit("Job log ingress", MAX_CONCURRENT_CALLS, io.zeroyaml.contracts.runner.v1.JobArtifactServiceGrpc.SERVICE_NAME);
 			// The last interceptor runs first: the call limit applies before authentication work.
 			server = NettyServerBuilder.forPort(properties.port(), credentials)
 					.executor(executor)

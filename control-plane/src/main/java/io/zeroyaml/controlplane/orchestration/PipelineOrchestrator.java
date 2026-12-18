@@ -1,10 +1,11 @@
 package io.zeroyaml.controlplane.orchestration;
 
-import java.util.Objects;
-import java.util.LinkedHashMap;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -33,6 +34,7 @@ import io.zeroyaml.controlplane.execution.InvalidExecutionPlanException;
 import io.zeroyaml.controlplane.execution.JobCompletionListener;
 import io.zeroyaml.controlplane.execution.PipelineJobCreation;
 import io.zeroyaml.controlplane.execution.PipelineJobCreationService;
+import io.zeroyaml.controlplane.orchestration.GitHubCheckRuns.PreflightOutcome;
 
 /**
  * Joins a verified push to pipeline execution: connected repository, root file
@@ -58,6 +60,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 	private final RepositorySource source;
 	private final PipelineJobCreationService jobCreation;
 	private final PipelineProgression progression;
+	private final GitHubCheckRuns checks;
 	private final ExecutorService worker;
 	private final PipelineInferrer inferrer = new PipelineInferrer();
 	private final AtomicBoolean retryQueued = new AtomicBoolean();
@@ -69,9 +72,10 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 			RepositoryConnectionLookup connections,
 			RepositorySource source,
 			PipelineJobCreationService jobCreation,
-			PipelineProgression progression
+			PipelineProgression progression,
+			GitHubCheckRuns checks
 	) {
-		this(connections, source, jobCreation, progression, newWorker(), Clock.systemUTC());
+		this(connections, source, jobCreation, progression, checks, newWorker(), Clock.systemUTC());
 	}
 
 	@Scheduled(fixedDelay = 5000)
@@ -92,18 +96,10 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 		}
 	}
 
-	PipelineOrchestrator(
-			RepositoryConnectionLookup connections,
-			RepositorySource source,
-			PipelineJobCreationService jobCreation,
-			PipelineProgression progression,
-			ExecutorService worker
-	) {
-		this(connections, source, jobCreation, progression, worker, Clock.systemUTC());
-	}
-
 	PipelineOrchestrator(RepositoryConnectionLookup connections, RepositorySource source,
-			PipelineJobCreationService jobCreation, PipelineProgression progression, ExecutorService worker, Clock clock) {
+			PipelineJobCreationService jobCreation, PipelineProgression progression, GitHubCheckRuns checks,
+			ExecutorService worker, Clock clock) {
+		this.checks = Objects.requireNonNull(checks, "checks must not be null");
 		this.connections = Objects.requireNonNull(connections, "connections must not be null");
 		this.source = Objects.requireNonNull(source, "source must not be null");
 		this.jobCreation = Objects.requireNonNull(jobCreation, "jobCreation must not be null");
@@ -115,7 +111,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 	@Override
 	public void handle(RepositoryPushEvent event) {
 		Objects.requireNonNull(event, "event must not be null");
-		worker.execute(() -> runLogged("push delivery " + event.deliveryId(), () -> process(event, 0)));
+		worker.execute(() -> runLogged("push delivery " + event.deliveryId(), () -> process(event, 0, null)));
 	}
 
 	@Override
@@ -153,24 +149,48 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 		for (var push : due) {
 			var deliveryId = push.event().deliveryId();
 			rateLimitedPushes.remove(deliveryId);
-			runLogged("push delivery " + deliveryId, () -> process(push.event(), push.attempt()));
+			runLogged("push delivery " + deliveryId, () -> process(push.event(), push.attempt(), push.check()));
 		}
 	}
 
-	private void process(RepositoryPushEvent event, int attempt) {
+	/** Once a check is recorded, every way out leaves it with a run, a scheduled retry, or a final outcome. */
+	private void process(RepositoryPushEvent event, int attempt, UUID recordedCheck) {
+		var check = recordedCheck;
+		try {
+			if (!accepts(event)) {
+				// The connection can change while a rate-limited push waits for its retry.
+				checks.finishPreflight(check, PreflightOutcome.INSPECTION_FAILED);
+				return;
+			}
+			if (check == null) {
+				check = checks.record(event);
+			}
+			startPipeline(event, attempt, check);
+		}
+		catch (RuntimeException ex) {
+			checks.finishPreflight(check, PreflightOutcome.INTERNAL_ERROR);
+			throw ex;
+		}
+	}
+
+	private boolean accepts(RepositoryPushEvent event) {
 		var repository = event.repository();
 		var connection = connections.find(repository);
 		if (connection.isEmpty()) {
 			log.info("Push delivery {} for {} is ignored: the repository is not connected",
 					event.deliveryId(), repository.fullName());
-			return;
+			return false;
 		}
 		if (!connection.get().status().acceptsEvents()) {
 			log.info("Push delivery {} for {} is ignored: the connection is {}",
 					event.deliveryId(), repository.fullName(), connection.get().status());
-			return;
+			return false;
 		}
+		return true;
+	}
 
+	private void startPipeline(RepositoryPushEvent event, int attempt, UUID check) {
+		var repository = event.repository();
 		var reference = new RepositoryReference(source.location(repository), event.commitSha().value());
 		final RepositorySnapshot snapshot;
 		try {
@@ -180,22 +200,26 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 			if (attempt < 2 && ex.retryAfter().compareTo(Duration.ofHours(12)) <= 0
 					&& (rateLimitedPushes.containsKey(event.deliveryId()) || rateLimitedPushes.size() < QUEUE_CAPACITY)) {
 				var delay = ex.retryAfter().multipliedBy(1L << attempt);
-				rateLimitedPushes.put(event.deliveryId(), new RateLimitedPush(event, attempt + 1, clock.instant().plus(delay)));
+				checks.awaitRetry(check, delay);
+				rateLimitedPushes.put(event.deliveryId(), new RateLimitedPush(event, check, attempt + 1, clock.instant().plus(delay)));
 				log.warn("Push delivery {} was rate limited; a retry is scheduled", event.deliveryId());
 			} else {
 				log.warn("Push delivery {} was rate limited and cannot be retried automatically; redeliver it later", event.deliveryId());
+				checks.finishPreflight(check, PreflightOutcome.RATE_LIMITED);
 			}
 			return;
 		}
 		catch (RepositorySnapshotUnavailableException ex) {
 			log.warn("No pipeline for push delivery {} of {} at {}: {}",
 					event.deliveryId(), repository.fullName(), event.commitSha().value(), ex.getMessage());
+			checks.finishPreflight(check, PreflightOutcome.INSPECTION_FAILED);
 			return;
 		}
 
 		switch (inferrer.infer(reference, snapshot)) {
 			case PipelineInference.Inferred inferred -> {
 				var pipeline = inferred.pipeline();
+				checks.link(check, pipeline);
 				final PipelineJobCreation creation;
 				try {
 					creation = jobCreation.createJobs(pipeline, PipelineTrigger.GITHUB_PUSH);
@@ -203,6 +227,7 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 				catch (InvalidExecutionPlanException ex) {
 					log.warn("Rejected execution plan for push delivery {} of {} at {}: {}",
 							event.deliveryId(), repository.fullName(), event.commitSha().value(), ex.getMessage());
+					checks.finishPreflight(check, PreflightOutcome.INVALID_PLAN);
 					return;
 				}
 				log.info("Push delivery {} of {} at {} maps to pipeline {} with {} steps",
@@ -210,16 +235,20 @@ class PipelineOrchestrator implements RepositoryPushEventHandler, JobCompletionL
 						pipeline.id().value(), creation.jobs().size());
 				progression.advance(pipeline.id(), pipeline.source());
 			}
-			case PipelineInference.Unsupported unsupported -> log.info(
-					"No pipeline for push delivery {} of {} at {}: {}",
-					event.deliveryId(), repository.fullName(), event.commitSha().value(), unsupported.reason());
-			case PipelineInference.Ambiguous ambiguous -> log.info(
-					"No pipeline for push delivery {} of {} at {}: several build files are present {}",
-					event.deliveryId(), repository.fullName(), event.commitSha().value(), ambiguous.candidates());
+			case PipelineInference.Unsupported unsupported -> {
+				log.info("No pipeline for push delivery {} of {} at {}: {}",
+						event.deliveryId(), repository.fullName(), event.commitSha().value(), unsupported.reason());
+				checks.finishPreflight(check, PreflightOutcome.UNSUPPORTED);
+			}
+			case PipelineInference.Ambiguous ambiguous -> {
+				log.info("No pipeline for push delivery {} of {} at {}: several build files are present {}",
+						event.deliveryId(), repository.fullName(), event.commitSha().value(), ambiguous.candidates());
+				checks.finishPreflight(check, PreflightOutcome.AMBIGUOUS);
+			}
 		}
 	}
 
-	private record RateLimitedPush(RepositoryPushEvent event, int attempt, Instant retryAt) { }
+	private record RateLimitedPush(RepositoryPushEvent event, UUID check, int attempt, Instant retryAt) { }
 
 	private static void runLogged(String work, Runnable task) {
 		try {

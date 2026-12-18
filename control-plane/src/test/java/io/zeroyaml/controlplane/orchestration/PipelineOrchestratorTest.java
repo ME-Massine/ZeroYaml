@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -22,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -56,6 +59,7 @@ import io.zeroyaml.controlplane.execution.JobExecutionStatusRecorder;
 import io.zeroyaml.controlplane.execution.JobStatusReport;
 import io.zeroyaml.controlplane.execution.JobStatusReportDecision;
 import io.zeroyaml.controlplane.execution.JobStore;
+import io.zeroyaml.controlplane.orchestration.GitHubCheckRuns.PreflightOutcome;
 import io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.FixedRunnerSelector;
 import io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.InlineExecutor;
 import io.zeroyaml.controlplane.orchestration.OrchestrationTestDoubles.RecordingRunnerClient;
@@ -83,15 +87,80 @@ class PipelineOrchestratorTest {
 	private final RecordingRunnerClient runner = new RecordingRunnerClient();
 	private final StubRepositorySource source = new StubRepositorySource();
 	private final Map<RepositoryIdentity, RepositoryConnection> connections = new HashMap<>();
+	private final GitHubCheckRuns checks = mock(GitHubCheckRuns.class);
 	private final InlineExecutor worker = new InlineExecutor();
 	private final PipelineOrchestrator orchestrator = new PipelineOrchestrator(
 			identity -> Optional.ofNullable(connections.get(identity)),
 			source,
 			ExecutionTestSupport.jobCreation(jobs, clock),
 			progression(jobs, selector, runner, clock),
-			worker);
+			checks, worker, clock);
 	private final JobExecutionStatusRecorder recorder =
 			ExecutionTestSupport.statusRecorder(jobs, orchestrator);
+
+	@Test
+	void recordsChecksOnlyForAcceptedPushesAndLinksTheirPlans() {
+		var ignored = push("delivery-ignored");
+		orchestrator.handle(ignored);
+		verify(checks, never()).record(ignored);
+
+		connect(true);
+		var skipped = push("delivery-skipped");
+		var skippedCheck = UUID.randomUUID();
+		when(checks.record(skipped)).thenReturn(skippedCheck);
+		source.paths = Set.of("README.md");
+		orchestrator.handle(skipped);
+		verify(checks).finishPreflight(skippedCheck, PreflightOutcome.UNSUPPORTED);
+
+		var accepted = push("delivery-accepted");
+		var acceptedCheck = UUID.randomUUID();
+		when(checks.record(accepted)).thenReturn(acceptedCheck);
+		source.paths = Set.of("pom.xml");
+		orchestrator.handle(accepted);
+		verify(checks).link(eq(acceptedCheck), any());
+		assertEquals(1, runner.dispatched.size());
+	}
+
+	@Test
+	void finishesTheCheckWhenRecordingJobsFailsUnexpectedly() {
+		connect(true);
+		source.paths = Set.of("pom.xml");
+		var failing = mock(JobStore.class);
+		when(failing.findPipelineStepStatuses(any(), any())).thenThrow(new IllegalStateException("database timeout"));
+		var failed = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
+				ExecutionTestSupport.jobCreation(failing, clock), progression(jobs, selector, runner, clock),
+				checks, worker, clock);
+		var push = push("delivery-1");
+		var check = UUID.randomUUID();
+		when(checks.record(push)).thenReturn(check);
+
+		failed.handle(push);
+
+		verify(checks).finishPreflight(check, PreflightOutcome.INTERNAL_ERROR);
+		assertTrue(runner.dispatched.isEmpty());
+	}
+
+	@Test
+	void finishesTheCheckWhenTheConnectionIsLostBeforeARateLimitRetry() {
+		connect(true);
+		source.rateLimited = true;
+		var retryClock = mock(Clock.class);
+		when(retryClock.instant()).thenReturn(NOW);
+		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
+				ExecutionTestSupport.jobCreation(jobs, clock), progression(jobs, selector, runner, clock),
+				checks, worker, retryClock);
+		var push = push("delivery-rate");
+		var check = UUID.randomUUID();
+		when(checks.record(push)).thenReturn(check);
+		retrying.handle(push);
+		verify(checks).awaitRetry(check, Duration.ofMinutes(1));
+
+		connections.clear();
+		when(retryClock.instant()).thenReturn(NOW.plusSeconds(60));
+		retrying.retryQueued();
+
+		verify(checks).finishPreflight(check, PreflightOutcome.INSPECTION_FAILED);
+	}
 
 	@Test
 	void runsBuildThenTestOnTheAssignedRunnerAndRecordsSuccess() {
@@ -227,7 +296,7 @@ class PipelineOrchestratorTest {
 		when(retryClock.instant()).thenReturn(NOW);
 		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
 				ExecutionTestSupport.jobCreation(jobs, clock), progression(jobs, selector, runner, clock),
-				worker, retryClock);
+				checks, worker, retryClock);
 
 		retrying.handle(push("delivery-rate"));
 		retrying.retryQueued();
@@ -257,7 +326,7 @@ class PipelineOrchestratorTest {
 		when(retryClock.instant()).thenReturn(NOW);
 		var progression = spy(progression(jobs, selector, runner, clock));
 		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), retrySource,
-				ExecutionTestSupport.jobCreation(jobs, clock), progression, worker, retryClock);
+				ExecutionTestSupport.jobCreation(jobs, clock), progression, checks, worker, retryClock);
 		retrying.handle(push("delivery-malformed-source"));
 		retrying.handle(push("delivery-unsupported-plan"));
 		retrying.handle(push("delivery-valid"));
@@ -293,7 +362,7 @@ class PipelineOrchestratorTest {
 		when(retryClock.instant()).thenReturn(NOW);
 		var retrying = new PipelineOrchestrator(identity -> Optional.ofNullable(connections.get(identity)), source,
 				ExecutionTestSupport.jobCreation(jobs, clock), progression(jobs, selector, runner, clock),
-				worker, retryClock);
+				checks, worker, retryClock);
 		retrying.handle(push("delivery-rate"));
 		when(retryClock.instant()).thenReturn(NOW.plusSeconds(60));
 		retrying.retryQueued();
@@ -317,7 +386,7 @@ class PipelineOrchestratorTest {
 		var executor = mock(ExecutorService.class);
 		var draining = new PipelineOrchestrator(identity -> Optional.empty(), source,
 				ExecutionTestSupport.jobCreation(jobs, clock),
-				progression(jobs, selector, runner, clock), executor);
+				progression(jobs, selector, runner, clock), checks, executor, clock);
 
 		draining.shutdown();
 

@@ -66,6 +66,21 @@ class ConcurrentCallLimitTest {
 				&& "Test listener is at its concurrent call limit".equals(status.getDescription())), any());
 	}
 
+	@Test void artifactCallLimitRefusalIsRetryableBeforeHandlerInvocation() {
+		var limit = new ConcurrentCallLimit("Output",1,"test.Artifact");
+		limit.interceptCall(call(),new Metadata(),handler);
+		var refused=call();
+		org.mockito.Mockito.when(refused.getMethodDescriptor()).thenReturn(STREAMING.toBuilder()
+				.setFullMethodName("test.Artifact/Put").build());
+		limit.interceptCall(refused,new Metadata(),handler);
+		verify(refused).close(argThat(status -> status.getCode()==Status.Code.ABORTED),any());
+		assertEquals(1,started.get());
+		var logCall=call();
+		org.mockito.Mockito.when(logCall.getMethodDescriptor()).thenReturn(STREAMING);
+		limit.interceptCall(logCall,new Metadata(),handler);
+		verify(logCall).close(argThat(status -> status.getCode()==Status.Code.RESOURCE_EXHAUSTED),any());
+	}
+
 	@Test
 	void releasesEachPermitExactlyOnceAcrossCloseCompleteAndCancel() {
 		var limit = new ConcurrentCallLimit("Test listener", 1);

@@ -18,13 +18,13 @@ class GrpcJobArtifactService extends JobArtifactServiceGrpc.JobArtifactServiceIm
 	private static final Logger log = LoggerFactory.getLogger(GrpcJobArtifactService.class);
 	private static final Status UPLOAD_BUSY = Status.ABORTED.withDescription("Artifact admission busy before write");
 	private final JobArtifactStore store;
-	private final Semaphore admission = new Semaphore(1);
+	private final Semaphore admission = new Semaphore(4);
 
 	GrpcJobArtifactService(JobArtifactStore store) { this.store = store; }
 
 	@Override
 	public void putArtifact(PutArtifactRequest request, StreamObserver<PutArtifactResponse> response) {
-		// Never let artifact lock waiters occupy all eight output workers.
+		// Never let artifact lock waiters occupy the four output workers reserved for logs.
 		if (!admission.tryAcquire()) { response.onError(UPLOAD_BUSY.asRuntimeException()); return; }
 		try {
 			if (!request.getRunnerId().equals(JobLogAuthentication.RUNNER_ID.get()) || request.getInstanceId().length() > 256) {

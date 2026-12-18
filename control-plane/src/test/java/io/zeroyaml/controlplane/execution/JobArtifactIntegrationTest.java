@@ -418,7 +418,7 @@ class JobArtifactIntegrationTest {
 		var release = new CountDownLatch(1);
 		try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			var writer = workers.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(tx -> {
-				jdbc.sql("SELECT pg_advisory_xact_lock(178178)").query(rs -> { rs.next(); return 0; });
+				jdbc.sql("SELECT pg_advisory_xact_lock(178179, :key)").param("key",job.hashCode()).query(rs -> { rs.next(); return 0; });
 				locked.countDown();
 				try { assertTrue(release.await(10, TimeUnit.SECONDS)); }
 				catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
@@ -435,6 +435,34 @@ class JobArtifactIntegrationTest {
 		}
 		mvc.perform(get(path).secure(true).header("Authorization", "Bearer "+token))
 				.andExpect(status().isOk());
+	}
+
+	@Test void stalledPublicationDoesNotBlockAnotherJobsCompleteUploadOrDownload() throws Exception {
+		store.put(job,"runner","instance",0,new byte[8],false);
+		var other=addRunnerJob(2);
+		var blocked=new CountDownLatch(1);
+		var resume=new CountDownLatch(1);
+		var calls=new AtomicInteger();
+		var slow=spy(store);
+		doAnswer(call -> {
+			if (calls.incrementAndGet()==1) { blocked.countDown(); assertTrue(resume.await(10,TimeUnit.SECONDS)); }
+			return call.callRealMethod();
+		}).when(slow).syncDirectory(any());
+		try (var workers=Executors.newVirtualThreadPerTaskExecutor()) {
+			var first=workers.submit(() -> slow.put(job,"runner","instance",8,new byte[0],true));
+			try {
+				assertTrue(blocked.await(5,TimeUnit.SECONDS));
+				var second=workers.submit(() -> {
+					slow.put(other,"runner","instance",0,new byte[4],false);
+					slow.put(other,"runner","instance",4,new byte[0],true);
+					try (var archive=slow.open(run,other)) { assertEquals(4,archive.stream().readAllBytes().length); }
+					return null;
+				});
+				second.get(5,TimeUnit.SECONDS);
+			} finally { resume.countDown(); }
+			first.get(5,TimeUnit.SECONDS);
+		}
+		assertEquals(12,chargedBytes());
 	}
 
 	@Test void concurrentFirstChunksLeaveReconciliationToTheReaper() throws Exception {

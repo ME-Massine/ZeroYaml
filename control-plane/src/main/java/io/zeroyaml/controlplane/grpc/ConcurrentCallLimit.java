@@ -18,7 +18,7 @@ import io.grpc.Status;
  * Caps concurrent calls on one gRPC listener. A call over the limit is answered
  * with {@code RESOURCE_EXHAUSTED} at once instead of waiting for a worker, so a
  * burst never accumulates threads or queued work behind a slow dependency such
- * as the Job store or the log retention lock. Neither Runner client retries a
+ * as the Job store or the log retention lock. Log and status clients do not retry a
  * refused call: a lost log chunk is reported in its final marker, and a lost
  * status report is recovered by reconciliation.
  *
@@ -34,11 +34,18 @@ public final class ConcurrentCallLimit implements ServerInterceptor {
 	private static final Context.Key<StreamCloseRelease> STREAM_CLOSE = Context.key("zeroyaml-call-limit-stream-close");
 	private final Semaphore permits;
 	private final String refusalDescription;
+	private final String retryableService;
 
 	/**
 	 * @param listenerName names the listener in the refusal sent to the caller, for example "Job log ingress"
 	 */
 	public ConcurrentCallLimit(String listenerName, int maxConcurrentCalls) {
+		this(listenerName,maxConcurrentCalls,null);
+	}
+
+	/** A service may retry admission refusal because no handler has run yet. */
+	public ConcurrentCallLimit(String listenerName, int maxConcurrentCalls, String retryableService) {
+		this.retryableService=retryableService;
 		if (maxConcurrentCalls < 1) {
 			throw new IllegalArgumentException("maxConcurrentCalls must be positive");
 		}
@@ -64,7 +71,9 @@ public final class ConcurrentCallLimit implements ServerInterceptor {
 	public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
 			Metadata headers, ServerCallHandler<ReqT, RespT> next) {
 		if (!permits.tryAcquire()) {
-			call.close(Status.RESOURCE_EXHAUSTED.withDescription(refusalDescription), new Metadata());
+			var status = retryableService != null && call.getMethodDescriptor().getFullMethodName().startsWith(retryableService + "/")
+					? Status.ABORTED : Status.RESOURCE_EXHAUSTED;
+			call.close(status.withDescription(refusalDescription), new Metadata());
 			return new ServerCall.Listener<>() { };
 		}
 		var released = new AtomicBoolean();

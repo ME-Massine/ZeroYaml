@@ -12,10 +12,10 @@ import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.zeroyaml.contracts.runner.v1.*;
 
-/** A blocked filesystem operation admits no additional artifact worker. */
+/** Four blocked artifact workers leave four listener workers available for logs. */
 class JobArtifactAdmissionTest {
 	@Test void rejectsConcurrentUploadsAndReleasesAdmissionAfterFailure() throws Exception {
-		var entered = new CountDownLatch(1);
+		var entered = new CountDownLatch(4);
 		var release = new CountDownLatch(1);
 		var store = mock(JobArtifactStore.class);
 		doAnswer(call -> {
@@ -27,17 +27,16 @@ class JobArtifactAdmissionTest {
 		var request = PutArtifactRequest.newBuilder().setJobId(UUID.randomUUID().toString())
 				.setRunnerId("runner").setInstanceId("instance").build();
 		var context = Context.current().withValue(JobLogAuthentication.RUNNER_ID,"runner");
-		var first = new Reply();
-		var worker = new Thread(() -> context.run(() -> service.putArtifact(request,first)));
-		worker.start();
+		var workers = java.util.stream.IntStream.range(0,4).mapToObj(i -> new Thread(() -> context.run(() -> service.putArtifact(request,new Reply())))).toList();
+		workers.forEach(Thread::start);
 		try {
 			assertTrue(entered.await(5,TimeUnit.SECONDS));
 			var busy = new Reply();
 			context.run(() -> service.putArtifact(request,busy));
 			assertEquals(Status.Code.ABORTED,Status.fromThrowable(busy.error.get()).getCode());
-			verify(store,times(1)).put(any(),anyString(),anyString(),anyLong(),any(),anyBoolean());
-		} finally { release.countDown(); worker.join(5000); }
-		assertFalse(worker.isAlive());
+			verify(store,times(4)).put(any(),anyString(),anyString(),anyLong(),any(),anyBoolean());
+		} finally { release.countDown(); for (var worker:workers) { worker.join(5000); } }
+		workers.forEach(worker -> assertFalse(worker.isAlive()));
 		reset(store);
 		var recovered = new Reply();
 		context.run(() -> service.putArtifact(request,recovered));

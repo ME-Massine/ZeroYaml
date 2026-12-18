@@ -37,13 +37,16 @@ read, write, and traverse it. Deploy with a private,
 service-owned volume and trusted parent directories. The artifact store requires
 POSIX permissions, directory sync, and reliable advisory file locks; leave it
 disabled on filesystems that do not support these features. Avoid out-of-band file edits. Stop old Control Plane artifact writers before
-upgrading to V9: older writers do not reserve bytes in the new ledger. V9 rejects
+upgrading to V10: older writers do not reserve bytes in the new ledger. V10 rejects
 new uploads until the background worker charges existing files. The configured
-upload borrows one pooled connection and holds a PostgreSQL session advisory
-lock across separately committed reservation and publication transactions.
-It never borrows a second connection while holding that lock. The session lock
-is explicitly released before returning the connection; failed unlocks abort
-that connection. Reaper accounting lock waits are bounded to 100 ms.
+upload borrows one pooled connection and holds a per-Job session advisory lock
+(namespace 178179, UUID hash key) through disk I/O. Hash collisions serialize
+those Jobs safely. Aggregate quota changes use global lock 178178 only inside
+short reservation/publication transactions, with no file writes or fsync under
+that lock. Downloads and reaper candidates use the same per-Job lock; inventory
+runs outside it. Locks have bounded waits, and session locks are released before
+returning pooled connections. Four artifact handlers can run concurrently per
+replica, leaving four output workers for logs.
 
 ## Capture and publication
 
@@ -87,8 +90,8 @@ retryable status. Old servers return
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 
-V8 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
-V9 adds a durable aggregate and per-archive charges. An upload reserves any
+V9 adds PostgreSQL metadata for run identity, byte count, completion, and expiry.
+V10 adds a durable aggregate and per-archive charges. An upload reserves any
 additional bytes in a separate commit before writing, while retaining the
 accounting lock. Full-sized chunks reserve up to 1 MiB at a time, clipped by the
 per-Job and aggregate quotas. Later chunks inside that reservation do not need
@@ -124,14 +127,11 @@ from before the artifact migrations; do not edit Flyway history in place.
 
 ### Migration sequencing for open PRs
 
-Main currently ends at V7. This PR takes the next free versions, V8 and V9,
-so it can deploy directly onto main without relying on another open PR.
-[#297](https://github.com/MohamedMBG/ZeroYaml/pull/297) and
-[#300](https://github.com/MohamedMBG/ZeroYaml/pull/300) must rebase and choose
-versions above V9 after this PR merges. Recheck main before merge; never
-renumber migrations already applied in a shared environment. Disposable
-local databases that applied this branch's former V9/V10 migrations must be
-restored from a pre-artifact backup before testing the new numbering.
+Main includes check-run migration V8 from merged PR #300. This branch includes
+that main change and uses V9 for artifact metadata and V10 for disk accounting.
+Unmerged PR #297 must rebase and take versions above V10. Recheck main before
+merging. Never renumber deployed migrations; restore a pre-artifact database
+backup for disposable local databases that applied the previous V8/V9 numbering.
 
 ## Download
 
@@ -171,7 +171,7 @@ Remove-Item Env:ZEROYAML_RUNNER_DOCKER_TESTS
 Pop-Location
 ```
 
-PR #299 review: staged uploads expire after five minutes of inactivity. Active downloads hold shared filesystem locks; expiry retains their files and quota until the last stream closes, including across replicas. The shared volume must support advisory file locks. One artifact handler at a time reserves seven listener workers for logs. Chunks are filled to 64 KiB before each RPC, with only the final chunk shorter.
+PR #299 review: staged uploads expire after five minutes of inactivity. Active downloads hold shared filesystem locks; expiry retains their files and quota until the last stream closes, including across replicas. The shared volume must support advisory file locks. Four artifact handlers leave four listener workers for logs. Chunks are filled to 64 KiB before each RPC, with only the final chunk shorter.
 
 Downloads have a five-minute total lease and a 30-second idle lease, checked
 independently every second. Progress refreshes only the idle timer. An expired
@@ -180,3 +180,10 @@ its share of the file lock; remaining readers keep their own leases. Reclamation
 can then run on the next sweep. The client may see a truncated response when its
 lease expires, and must download again. These bounds limit retention extensions
 from a stalled client; they do not bound a filesystem operation stalled in the OS.
+
+The shared listener maps only artifact call-limit refusal, before a handler is
+invoked, to ABORTED. The Runner already retries that status with bounded jitter
+until its capture deadline. Log and status refusals retain RESOURCE_EXHAUSTED;
+byte and bundle quotas also remain non-retryable RESOURCE_EXHAUSTED. Generic
+UNAVAILABLE/CANCELLED transport outcomes remain non-retryable because they can
+also follow a committed write whose acknowledgement was lost.

@@ -1,6 +1,6 @@
 # ZeroYAML Project Progress
 
-Last updated: 2026-12-15 (local PR #299 review fixes)
+Last updated: 2026-12-17 (local PR #299 concurrency review fixes)
 
 Current phase: 4
 
@@ -35,6 +35,8 @@ Connected repository persistence for issue #19 is merged into `main` (pull reque
 The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runner whose Docker daemon answers at startup and whose registration was accepted reports `accepting_work = true`, and each accepted `RunJob` starts a background execution: a workspace volume, a checkout container that fetches the dispatched revision, and a Job container that runs the dispatched command as its entrypoint in the dispatched working directory, under memory, process-count, and `no-new-privileges` bounds and a configurable timeout. Every container and the volume are removed on success, failure, timeout, and cancellation, and each execution sends a running and a terminal status report through the issue #27 reporter. Job image and timeout are Runner configuration because the `runner.v1` contract does not carry them yet.
 
 ## Completed
+
+- The HTTPS v1 run summary (#175, PR #296) is merged into `main`. V7 records the trigger for new GitHub pushes and reports `UNKNOWN` for existing runs. See the [v1 run summary contract](./architecture/pipeline-orchestration.md#run-summary-api-v1).
 
 - Bootstrapped the Spring Boot control-plane service.
 - Bootstrapped the Go runner service.
@@ -204,7 +206,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
 
 - Issue #178: local implementation on `feat/issue-178-job-artifacts` adds opt-in
   Runner collection from `artifacts/`, bounded mTLS chunk uploads, persistent
-  filesystem bundles with PostgreSQL metadata (V8), retention and size quotas,
+  filesystem bundles with PostgreSQL metadata (V9), retention and size quotas,
   and authenticated HTTPS downloads scoped to a run and Job. This work is not
   merged or released, and #178 remains open pending review and human merge.
   See [Job artifacts](architecture/job-artifacts.md). PR #299 follow-up isolates
@@ -212,7 +214,7 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   and retains the archive lease through the final reader and failed commits.
   Download interruption cannot close another reader's descriptor. Bulk storage
   reconciliation runs only on the reaper, with each candidate rechecked under
-  the accounting lock. The next follow-up reserves cleanup, log flush, and
+  its per-Job lock. The next follow-up reserves cleanup, log flush, and
   terminal reporting time before artifact capture. The durable ledger accounts for upload
   bytes incrementally, preserving a durable charge across failed writes or
   commit, and download admission has one bounded lock wait per replica.
@@ -224,6 +226,10 @@ The Runner Docker execution sandbox for issue #25 is merged into `main`. A Runne
   editor/generated-class interference. Required remote checks and two approvals
   remain pending.
 - Issue #176 is tracked separately in open PR #297 and is outside the #299 branch.
+
+- Issue #177 is merged through PR #300. Optional GitHub App check runs persist lifecycle publication, check IDs, trigger correlation, and retryable publication state. Its migration V8 is retained from main. See [GitHub check runs](./architecture/github-check-runs.md).
+
+- Phase 4 issues #176 and #178 have open pull requests (#297 and #299).
 
 ## Roadmap
 
@@ -341,3 +347,5 @@ header matches the stored archive bytes. Isolated Linux Control Plane
 OS/opt-in skips), including all 22 artifact integration tests.
 `git diff --check` passed. This change remains unmerged; required hosted checks
 and human review remain pending. Nothing was staged, committed, or pushed.
+
+Latest PR #299 fixes (local, unmerged): merge current main, reserve V9/V10 after check-run V8, use per-Job disk locks and short aggregate quota transactions, and map pre-handler artifact call-limit refusals to retryable ABORTED. Isolated Linux `sh ./mvnw --batch-mode verify` passed 719 tests (zero failures/errors, 4 skips), including all 23 artifact integration and eight call-limit tests. Runner `go test ./...` and `go vet ./...` passed; `git diff --check` passed. The upstream merge remains uncommitted; required hosted checks, approvals, and human publishing remain pending.
