@@ -29,6 +29,7 @@ import javax.sql.DataSource;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -58,11 +59,18 @@ class JobArtifactStore {
 	private final long maxTotal;
 	private final long retentionSeconds;
 
-	JobArtifactStore(JdbcClient jdbc, PlatformTransactionManager transactions, DataSource dataSource,
+	@Autowired
+	JobArtifactStore(ArtifactDatabase database,
 			@Value("${zeroyaml.artifacts.directory:}") String directory,
 			@Value("${zeroyaml.artifacts.max-job-bytes:104857600}") long maxJob,
 			@Value("${zeroyaml.artifacts.max-total-bytes:1073741824}") long maxTotal,
 			@Value("${zeroyaml.artifacts.retention-seconds:604800}") long retentionSeconds) throws IOException {
+		this(JdbcClient.create(database.source()), new org.springframework.jdbc.support.JdbcTransactionManager(database.source()),
+				database.source(), directory, maxJob, maxTotal, retentionSeconds);
+	}
+
+	JobArtifactStore(JdbcClient jdbc, PlatformTransactionManager transactions, DataSource dataSource,
+			String directory, long maxJob, long maxTotal, long retentionSeconds) throws IOException {
 		this.jdbc = jdbc;
 		this.transaction = new TransactionTemplate(transactions);
 		this.dataSource = dataSource;
@@ -114,7 +122,7 @@ class JobArtifactStore {
 		if (!enabled()) { throw Status.UNIMPLEMENTED.asRuntimeException(); }
 		if (offset < 0 || content.length > CHUNK_BYTES || (complete && content.length != 0)
 				|| (!complete && content.length == 0)) { throw Status.INVALID_ARGUMENT.asRuntimeException(); }
-		// One pooled connection owns a session lock across separately committed
+		// One artifact-pool connection owns a session lock across separately committed
 		// reservation and publication transactions. No second connection is borrowed.
 		try (var connection = dataSource.getConnection()) {
 			var single = new org.springframework.jdbc.datasource.SingleConnectionDataSource(connection, true);
@@ -151,7 +159,7 @@ class JobArtifactStore {
 				if (first || nextBytes > priorCharge) {
 					reservedBytes = uploadTransaction.execute(tx -> {
 						// This refusal is before any mutation and safe to retry.
-						if (!jdbc.sql("SELECT pg_try_advisory_xact_lock(178178)").query(Boolean.class).single()) { throw new UploadBusy(); }
+						tryLockUploadQuota(jdbc);
 						var current = uploadState(jdbc, job);
 						long capacity = maxTotal - (current.usedBytes() - priorCharge);
 						if (nextBytes > capacity) { throw Status.RESOURCE_EXHAUSTED.withDescription("Aggregate artifact byte quota exceeded").asRuntimeException(); }
@@ -200,7 +208,9 @@ class JobArtifactStore {
 					// Release unused reservation only with durable publication. An aborted
 					// upload keeps its charge until the reaper can verify physical state.
 					if (complete) {
-						lockGlobal(jdbc);
+						// A lock refusal rolls back this transaction. The synced file
+						// stays staged and the same empty marker can safely be retried.
+						tryLockUploadQuota(jdbc);
 						quota.setCharge(job, committedCharge, nextBytes);
 					}
 				});
@@ -288,6 +298,12 @@ class JobArtifactStore {
 	static final class UploadBusy extends RuntimeException { }
 
 	static final class DownloadBusy extends RuntimeException { }
+
+	private static void tryLockUploadQuota(JdbcClient client) {
+		if (!client.sql("SELECT pg_try_advisory_xact_lock(178178)").query(Boolean.class).single()) {
+			throw new UploadBusy();
+		}
+	}
 
 	private void lock() { lockGlobal(jdbc); }
 

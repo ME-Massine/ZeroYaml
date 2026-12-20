@@ -18,6 +18,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.jdbc.autoconfigure.JdbcConnectionDetails;
 import org.springframework.boot.jdbc.test.autoconfigure.JdbcTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.boot.testcontainers.context.ImportTestcontainers;
@@ -53,6 +54,7 @@ import com.google.protobuf.ByteString;
 class JobArtifactIntegrationTest {
 	@Autowired JdbcClient jdbc;
 	@Autowired DataSource dataSource;
+	@Autowired JdbcConnectionDetails connectionDetails;
 	@Autowired PlatformTransactionManager transactions;
 	@TempDir Path directory;
 	UUID job;
@@ -98,6 +100,99 @@ class JobArtifactIntegrationTest {
 			}
 			try(var stream=singleStore.open(run,job)) { assertArrayEquals(new byte[]{1},stream.stream().readAllBytes()); }
 		}
+	}
+
+	@Test void stalledArtifactSyncLeavesSingleLifecycleConnectionAvailable() throws Exception {
+		var syncing = new CountDownLatch(1);
+		var resume = new CountDownLatch(1);
+		try (var lifecycle = new com.zaxxer.hikari.HikariDataSource();
+				var artifacts = new ArtifactDatabase(connectionDetails);
+				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			lifecycle.setJdbcUrl(connectionDetails.getJdbcUrl());
+			lifecycle.setUsername(connectionDetails.getUsername());
+			lifecycle.setPassword(connectionDetails.getPassword());
+			lifecycle.setMaximumPoolSize(1);
+			lifecycle.setConnectionTimeout(1000);
+			var lifecycleJdbc = JdbcClient.create(lifecycle);
+			var isolated = new JobArtifactStore(artifacts, directory.toString(), 8, 12, 604800) {
+				@Override void syncDirectory(Path path) throws java.io.IOException {
+					syncing.countDown();
+					try {
+						if (!resume.await(10, TimeUnit.SECONDS)) { throw new java.io.IOException("test did not release sync"); }
+					} catch (InterruptedException interrupted) {
+						Thread.currentThread().interrupt();
+						throw new java.io.IOException(interrupted);
+					}
+					super.syncDirectory(path);
+				}
+			};
+			isolated.put(job, "runner", "instance", 0, new byte[]{1}, false);
+			var publication = workers.submit(() -> isolated.put(job, "runner", "instance", 1, new byte[0], true));
+			try {
+				assertTrue(syncing.await(5, TimeUnit.SECONDS));
+				assertEquals(1, artifacts.source().getHikariPoolMXBean().getActiveConnections());
+				var lifecycleJob = workers.submit(() -> lifecycleJdbc.sql(
+						"UPDATE job SET status='RUNNING', started_at=CURRENT_TIMESTAMP WHERE id=:id AND status='QUEUED'")
+						.param("id", job).update());
+				assertEquals(1, lifecycleJob.get(3, TimeUnit.SECONDS));
+				assertFalse(publication.isDone());
+			} finally {
+				resume.countDown();
+			}
+			publication.get(5, TimeUnit.SECONDS);
+			try (var input = isolated.open(run, job)) {
+				assertNotNull(input);
+				assertArrayEquals(new byte[]{1}, input.stream().readAllBytes());
+			}
+		}
+	}
+
+	@Test void quotaLockRefusalForCompletionIsRetryableWithoutChangingStagedState() throws Exception {
+		byte[] content = new byte[64 << 10];
+		content[0] = 42;
+		var large = new JobArtifactStore(jdbc, transactions, dataSource, directory.toString(), 2L << 20, 3L << 20, 60);
+		large.put(job, "runner", "instance", 0, content, false);
+		long charge = chargedBytes();
+		assertTrue(charge > content.length);
+		var marker = PutArtifactRequest.newBuilder().setJobId(job.toString()).setRunnerId("runner")
+				.setInstanceId("instance").setOffset(content.length).setComplete(true).build();
+		var service = new GrpcJobArtifactService(large);
+		var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+		var completed = new AtomicInteger();
+		var observer = new io.grpc.stub.StreamObserver<PutArtifactResponse>() {
+			public void onNext(PutArtifactResponse value) { }
+			public void onError(Throwable error) { failure.set(error); }
+			public void onCompleted() { completed.incrementAndGet(); }
+		};
+		var runner = Context.current().withValue(JobLogAuthentication.RUNNER_ID, "runner");
+		try (var held = dataSource.getConnection(); var lock = held.createStatement()) {
+			lock.execute("SELECT pg_advisory_lock(178178)");
+			try {
+				runner.run(() -> service.putArtifact(marker, observer));
+				assertNotNull(failure.get());
+				assertEquals(Status.Code.ABORTED, Status.fromThrowable(failure.get()).getCode());
+				assertEquals(0, completed.get());
+				assertEquals(charge, chargedBytes());
+				assertNull(large.open(run, job));
+				assertEquals(content.length, Files.size(directory.resolve(job + ".tar")));
+			} finally {
+				lock.execute("SELECT pg_advisory_unlock(178178)");
+			}
+		}
+		failure.set(null);
+		runner.run(() -> service.putArtifact(marker, observer));
+		assertNull(failure.get());
+		assertEquals(1, completed.get());
+		assertEquals(content.length, chargedBytes());
+		try (var input = large.open(run, job)) {
+			assertNotNull(input);
+			assertArrayEquals(content, input.stream().readAllBytes());
+		}
+		runner.run(() -> service.putArtifact(marker, observer));
+		assertNotNull(failure.get());
+		assertEquals(Status.Code.FAILED_PRECONDITION, Status.fromThrowable(failure.get()).getCode());
+		assertEquals(1, completed.get());
+		assertEquals(content.length, chargedBytes());
 	}
 
 	@Test void reservesBeforeWritingAndReusesHeadroomAcrossChunks() throws Exception {

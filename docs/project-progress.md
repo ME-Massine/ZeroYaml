@@ -349,3 +349,9 @@ OS/opt-in skips), including all 22 artifact integration tests.
 and human review remain pending. Nothing was staged, committed, or pushed.
 
 Latest PR #299 fixes (local, unmerged): merge current main, reserve V9/V10 after check-run V8, use per-Job disk locks and short aggregate quota transactions, and map pre-handler artifact call-limit refusals to retryable ABORTED. Isolated Linux `sh ./mvnw --batch-mode verify` passed 719 tests (zero failures/errors, 4 skips), including all 23 artifact integration and eight call-limit tests. Runner `go test ./...` and `go vet ./...` passed; `git diff --check` passed. The upstream merge remains uncommitted; required hosted checks, approvals, and human publishing remain pending.
+
+PR #299 review follow-up (local, unmerged): give artifact upload, download
+open, and cleanup a bounded database pool separate from lifecycle work.
+Return a retryable refusal when an empty completion marker cannot acquire the
+quota lock before publishing metadata. The synced bundle and its quota charge
+stay staged until a later attempt publishes or retention cleanup runs.

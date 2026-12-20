@@ -30,16 +30,20 @@ registration. The Runner enforces its own 100 MiB upper bound, including tar
 headers and padding; larger server limits do not increase this bound.
 
 Use a persistent volume and back up it and PostgreSQL together. All Control Plane
-replicas must see the same private directory. A PostgreSQL advisory transaction
-lock serializes accounting and file operations across replicas. The service creates missing directories with mode 0700 and rejects a
+replicas must see the same private directory. PostgreSQL advisory locks serialize
+per-Job file operations and aggregate accounting across replicas. The service creates missing directories with mode 0700 and rejects a
 configured directory unless it is private (mode 0700) and the service can
 read, write, and traverse it. Deploy with a private,
 service-owned volume and trusted parent directories. The artifact store requires
 POSIX permissions, directory sync, and reliable advisory file locks; leave it
 disabled on filesystems that do not support these features. Avoid out-of-band file edits. Stop old Control Plane artifact writers before
 upgrading to V10: older writers do not reserve bytes in the new ledger. V10 rejects
-new uploads until the background worker charges existing files. The configured
-upload borrows one pooled connection and holds a per-Job session advisory lock
+new uploads until the background worker charges existing files. Artifact metadata
+uses a separate, lazy database pool with up to six connections per replica: four
+uploads, one download open, and one cleanup worker. Stalled artifact disk I/O
+cannot borrow lifecycle pool connections. Allow these extra connections in the
+PostgreSQL connection budget when artifacts are enabled. An upload borrows one
+artifact connection and holds a per-Job session advisory lock
 (namespace 178179, UUID hash key) through disk I/O. Hash collisions serialize
 those Jobs safely. Aggregate quota changes use global lock 178178 only inside
 short reservation/publication transactions, with no file writes or fsync under
@@ -73,10 +77,10 @@ failure, or Runner shutdown. A missing directory is normal and is not warned
 about. Rejected roots, oversize output, Docker failures, and upload failures
 are logged with bounded, stable diagnostics and preserve the command outcome. Delivery warnings include the gRPC status
 code without logging the remote message or archive content. Cleanup always
-follows collection. No automatic retry occurs after a write or an ambiguous
-failure; a failed upload never becomes downloadable. When the server explicitly
-rejects a chunk before writing due to contention, the Runner retries that same
-chunk with capped jittered backoff until the capture deadline. Individual RPCs
+follows collection. No automatic retry occurs after an ambiguous failure. When the server explicitly
+refuses a chunk before writing or an empty completion marker before metadata
+publication, the Runner retries that same request with capped jittered backoff
+until the capture deadline. An unpublished bundle is never downloadable. Individual RPCs
 remain bounded by the configured status-report call timeout. After Docker exits,
 stream draining continues within the capture deadline before the Runner publishes.
 
@@ -84,9 +88,12 @@ stream draining continues within the capture deadline before the Runner publishe
 an exact byte offset and a separate empty completion marker. The assignment must
 match a queued or running Job that belongs to a run. Offset gaps, replays, and
 writes to complete bundles fail with `FAILED_PRECONDITION`; attribution failures
-return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Temporary worker or cross-replica accounting lock contention returns
-`ABORTED` before any mutation. Post-admission failures do not return the
-retryable status. Old servers return
+return `PERMISSION_DENIED`; limits return `RESOURCE_EXHAUSTED`. Temporary worker or cross-replica lock contention returns `ABORTED`
+when the chunk has not been written or the empty completion marker cannot
+acquire the quota lock before publication. In the latter case, the synced file
+remains staged, retaining its existing quota charge until the marker is retried
+or the upload expires. I/O, database commit and uncertain failures do not return
+this retryable status. Old servers return
 `UNIMPLEMENTED`, which leaves capture best effort without affecting Job status.
 No protobuf numbers or existing lifecycle states change.
 

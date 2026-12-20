@@ -30,8 +30,9 @@ func (r *Reporter) UploadArtifact(ctx context.Context, job string, offset int64,
 	return sendArtifactChunk(ctx, r.timeout, client, request)
 }
 
-// ABORTED is reserved for admission rejection before a write. Retrying any other
-// status risks duplicating a committed chunk if its acknowledgement was lost.
+// ABORTED is reserved for an explicit refusal before any chunk bytes are
+// accepted or before an empty completion marker publishes metadata. Retrying
+// any other status risks repeating a committed request with a lost acknowledgement.
 func sendArtifactChunk(ctx context.Context, callTimeout time.Duration, client runnerv1.JobArtifactServiceClient, request *runnerv1.PutArtifactRequest) error {
 	const maxBackoff = 250 * time.Millisecond
 	backoff := 25 * time.Millisecond

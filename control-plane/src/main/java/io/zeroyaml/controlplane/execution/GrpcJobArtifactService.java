@@ -16,7 +16,7 @@ import io.zeroyaml.contracts.runner.v1.PutArtifactResponse;
 /** Accepts bounded chunks only from the certificate identity assigned by dispatch. */
 class GrpcJobArtifactService extends JobArtifactServiceGrpc.JobArtifactServiceImplBase {
 	private static final Logger log = LoggerFactory.getLogger(GrpcJobArtifactService.class);
-	private static final Status UPLOAD_BUSY = Status.ABORTED.withDescription("Artifact admission busy before write");
+	private static final Status UPLOAD_BUSY = Status.ABORTED.withDescription("Artifact request busy before progress was committed");
 	private final JobArtifactStore store;
 	private final Semaphore admission = new Semaphore(4);
 
